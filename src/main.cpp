@@ -1,4 +1,5 @@
 #include <QApplication>
+#include <QImageReader>
 #include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
@@ -148,6 +149,7 @@ int main(int argc, char **argv) {
                            "extract-preview", "inspect", "unpack", "compact", "relink",
                            "transform", "duplicate", "crop", "add-mask", "bench-edit",
                            "group", "ungroup", "move", "delete", "set-storage", "workspace",
+                           "crunch", "set-source", "paint",
                            "layers", "help", "--help"};
     bool isCli = cliCmds.contains(cmd);
     if (isCli && qEnvironmentVariableIsEmpty("DISPLAY"))
@@ -157,6 +159,7 @@ int main(int argc, char **argv) {
     QCoreApplication *appPtr = nullptr;
     if (!isCli || cmd == "bench-edit") appPtr = new QApplication(argc, argv);
     else appPtr = new QCoreApplication(argc, argv);
+    QImageReader::setAllocationLimit(0); // 8k canvases exceed Qt's 128 MiB default
     QCoreApplication::setApplicationName("photon-paint");
     QCoreApplication::setOrganizationName("photon-paint");
     Q_UNUSED(appPtr);
@@ -171,6 +174,7 @@ int main(int argc, char **argv) {
         opts.screenshot = a.get("screenshot");
         opts.openSymbol = a.get("symbol");
         opts.benchBoot = a.has("bench-boot");
+        opts.crunchReport = a.has("crunch-report");
         if (opts.benchBoot && !a.get("bench-boot").isEmpty()) opts.files.prepend(a.get("bench-boot"));
         if (a.has("add-layer")) {
             opts.addLayerDoc = a.get("add-layer");
@@ -199,8 +203,11 @@ int main(int argc, char **argv) {
                " preview DOC out.png | extract-preview DOC out.png | inspect DOC | unpack DOC dir\n"
                " group DOC --layers a,b [--name G] | ungroup DOC --layer G\n"
                " move DOC --layer L [--group GROUP|--top] --index N | delete DOC --layer L\n"
-               " set-storage DOC [--layer L] --mode lossless|photo95|photo90|inherit (no layer = doc default)\n"
+               " set-storage DOC [--layer L] --mode lossless|photo95|photo90|quant565|quant555|quant444|chroma2|inherit\n"
                " workspace DOC [--symbol S] [--set zoom=2,tool=brush,markers=1] (per-tab, outside .ppaint)\n"
+               " crunch DOC [--lossy photo90|photo95|jxl|quant565|quant555|quant444|chroma2] [--use-size] [--dry-run]\n"
+               " set-source DOC [--layer L] --mode embed|linked (no layer = import default)\n"
+               " paint DOC --layer L --x --y [--radius R] [--color #rrggbb] [--erase]\n"
                " compact DOC | layers DOC | bench-edit DOC\n");
         return 0;
     }
@@ -255,6 +262,13 @@ int main(int argc, char **argv) {
                                            {"depth", depth}, {"parent", parent},
                                            {"storage", n.storage},
                                            {"storage_effective", effectiveStorage(doc, n)},
+                                           {"storage_kind", storageKind(doc, n)},
+                                           {"stored_bytes", nodeStoredBytes(doc, n)},
+                                           {"source_format", n.sourceFormat},
+                                           {"linked", n.linked},
+                                           {"source_missing", sourceMissing(doc, n)},
+                                           {"delta_tiles", int(n.deltaTiles.size())},
+                                           {"islands", int(n.islands.size())},
                                            {"variant_group", n.variantGroup},
                                            {"variant_option", n.variantOption},
                                            {"filters", int(n.filters.size())}});
@@ -320,6 +334,53 @@ int main(int argc, char **argv) {
         printJson(o);
         return 0;
     }
+    if (cmd == "crunch") {
+        CrunchOpts opts;
+        opts.lossy = a.get("lossy");
+        if (!opts.lossy.isEmpty() &&
+            !QStringList{"photo90", "photo95", "jxl", "quant565", "quant555", "quant444", "chroma2"}.contains(opts.lossy))
+            return fail("bad --lossy " + opts.lossy);
+        opts.useSize = a.has("use-size");
+        opts.dryRun = a.has("dry-run");
+        qint64 fileBefore = QFileInfo(path).size();
+        QJsonObject report = crunchDocument(doc, opts, &err);
+        report["file_before"] = fileBefore;
+        if (!opts.dryRun) {
+            if (!saveDocument(doc, path, true, &err, nullptr, 1)) return fail(err);
+            report["file_after"] = QFileInfo(path).size();
+        }
+        printJson(report);
+        return 0;
+    }
+    if (cmd == "set-source") {
+        QString mode = a.get("mode");
+        if (a.has("layer") || a.has("node")) {
+            Node *n = nodeArg(doc, a);
+            if (!n) return fail("no such layer");
+            if (!setSourceMode(doc, *n, mode, &err)) return fail(err);
+            if (!saveOrFail(doc, path)) return 1;
+            printJson({{"layer", n->name}, {"storage_kind", storageKind(doc, *n)},
+                       {"linked", n->linked}});
+        } else {
+            if (mode != "embed" && mode != "linked") return fail("bad --mode " + mode);
+            doc.sourceDefault = mode;
+            if (!saveOrFail(doc, path)) return 1;
+            printJson({{"source_default", doc.sourceDefault}});
+        }
+        return 0;
+    }
+    if (cmd == "paint") {
+        Node *n = nodeArg(doc, a);
+        if (!n || n->type != "raster") return fail("paint DOC --layer L --x --y");
+        QColor color(a.get("color", "#ff0000"));
+        paintStamp(doc, *n, {a.get("x", "0").toDouble(), a.get("y", "0").toDouble()},
+                   a.get("radius", "16").toDouble(), color, a.has("erase"));
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"layer", n->name}, {"storage_kind", storageKind(doc, *n)},
+                   {"delta_tiles", int(n->deltaTiles.size())},
+                   {"mask", n->maskEnabled}});
+        return 0;
+    }
     if (cmd == "compact") {
         qint64 before = QFileInfo(path).size(), written = 0;
         if (!saveDocument(doc, path, true, &err, &written, 1)) return fail(err);
@@ -336,7 +397,9 @@ int main(int argc, char **argv) {
         if (imgs.isEmpty()) return fail("import DOC img...");
         QJsonArray added;
         for (auto &img : imgs) {
-            Node n = importImageAsLayer(doc, img, a.has("linked"), &err);
+            bool linked = a.has("linked") ||
+                          (!a.has("embed") && doc.sourceDefault == "linked");
+            Node n = importImageAsLayer(doc, img, linked, &err);
             if (!err.isEmpty()) return fail(err);
             if (a.has("name") && imgs.size() == 1) n.name = a.get("name");
             if (a.has("at")) {
@@ -349,7 +412,7 @@ int main(int argc, char **argv) {
             added.append(n.name);
         }
         if (!saveOrFail(doc, path)) return 1;
-        printJson({{"added", added}});
+        printJson({{"added", added}, {"file_bytes", QFileInfo(path).size()}});
         return 0;
     }
     if (cmd == "add-layer") {
@@ -586,7 +649,7 @@ int main(int argc, char **argv) {
     }
     if (cmd == "set-storage") {
         QString mode = a.get("mode");
-        if (!QStringList{"lossless", "photo95", "photo90", "inherit"}.contains(mode))
+        if (!QStringList{"lossless", "photo95", "photo90", "quant565", "quant555", "quant444", "chroma2", "inherit"}.contains(mode))
             return fail("bad --mode " + mode);
         if (a.has("layer") || a.has("node")) {
             Node *n = nodeArg(doc, a);
@@ -607,11 +670,26 @@ int main(int argc, char **argv) {
     if (cmd == "relink") {
         Node *n = nodeArg(doc, a);
         if (!n || a.pos.size() < 2) return fail("relink DOC --layer L img");
-        if (!relinkLayer(doc, *n, a.pos[1], &err)) return fail(err);
-        if (a.has("linked")) n->linked = true;
+        int deltaBefore = int(n->deltaTiles.size());
+        if (!relinkLayer(doc, *n, a.pos[1], &err, a.has("reset-delta")))
+            return fail(err);
+        if (a.has("linked") && !n->linked) {
+            QString e2;
+            setSourceMode(doc, *n, "linked", &e2);
+        }
+        if (a.has("embed") && n->linked) {
+            QString e2;
+            setSourceMode(doc, *n, "embed", &e2);
+        }
         if (!saveOrFail(doc, path)) return 1;
-        printJson({{"layer", n->name}, {"source", n->sourcePath},
-                   {"x", n->x}, {"y", n->y}, {"filters", int(n->filters.size())}});
+        QJsonObject out{{"layer", n->name}, {"source", n->sourcePath},
+                        {"x", n->x}, {"y", n->y},
+                        {"filters", int(n->filters.size())},
+                        {"storage_kind", storageKind(doc, *n)},
+                        {"delta_tiles", int(n->deltaTiles.size())}};
+        if (deltaBefore > 0 && !a.has("reset-delta"))
+            out["warning"] = "delta edits kept over new source (--reset-delta to drop)";
+        printJson(out);
         return 0;
     }
     if (cmd == "add-mask") {

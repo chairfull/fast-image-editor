@@ -17,7 +17,7 @@ for _ in range(14):
     x, y = random.randint(0, 900), random.randint(0, 520)
     d.ellipse([x, y, x + 90, y + 90],
               fill=(random.randint(120, 255), random.randint(80, 200), 60, 255))
-bg.save(f"{OUT}/bg.png")
+bg.convert("RGB").save(f"{OUT}/bg.jpg", quality=90)
 hero = Image.new("RGBA", (300, 380), (0, 0, 0, 0)); d = ImageDraw.Draw(hero)
 d.ellipse([90, 10, 210, 130], fill=(240, 200, 170, 255))
 d.rectangle([70, 130, 230, 330], fill=(200, 40, 60, 255))
@@ -34,7 +34,7 @@ def run(*a):
 
 doc = f"{OUT}/demo.ppaint"
 run("create", doc, "--size", "960x600")
-run("import", doc, f"{OUT}/bg.png", "--name", "backdrop", "--at", "0,0")
+run("import", doc, f"{OUT}/bg.jpg", "--name", "backdrop", "--at", "0,0")
 run("import", doc, f"{OUT}/hero.png", "--name", "hero", "--at", "330,150")
 run("import", doc, f"{OUT}/hat.png", "--name", "hat", "--at", "370,105", "--export", "separate")
 run("add-filter", doc, "--layer", "hero", "--type", "hsv", "--param", "hue=25")
@@ -42,4 +42,6 @@ run("add-filter", doc, "--layer", "backdrop", "--type", "blur", "--param", "radi
 run("add-marker", doc, "--name", "origin", "--x", "480", "--y", "530")
 run("add-marker", doc, "--name", "hitbox", "--type", "box",
     "--x", "400", "--y", "160", "--w", "160", "--h", "370")
+run("paint", doc, "--layer", "hero", "--x", "150", "--y", "200",
+    "--radius", "18", "--color", "#22cc44")
 print(doc)

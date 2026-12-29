@@ -11,6 +11,7 @@ struct GuiOptions {
     QString screenshot;
     QString openSymbol;
     bool benchBoot = false;
+    bool crunchReport = false;
     qint64 startMs = 0;
 };
 int runGui(const GuiOptions &opts);

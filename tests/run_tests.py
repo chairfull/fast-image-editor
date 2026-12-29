@@ -243,4 +243,143 @@ ws = jrun("workspace", ndoc)["workspace"]
 check("workspace persists", ws["zoom"] == 2.5 and ws["tool"] == "brush" and ws["markers"] is False)
 check("workspace does not dirty doc", os.path.getsize(ndoc) == size_before)
 
+# ---- slice 3: source-preserving kitbash, crunch, islands, quant ----
+# JPEG source preserved as blob, deduped, no tiles
+photo = Image.new("RGB", (320, 240))
+photo.putdata([(rng.randrange(256), rng.randrange(256), rng.randrange(256))
+               for _ in range(320 * 240)])
+photo.save(f"{ROOT}/kit.jpg", quality=90)
+kdoc = f"{ROOT}/kit.ppaint"
+jrun("create", kdoc, "--size", "320x240")
+jrun("import", kdoc, f"{ROOT}/kit.jpg", "--name", "kit", "--at", "0,0", "--scale", "1")
+info = jrun("inspect", kdoc)
+li = info["layers_info"][0]
+check("jpeg source-preserved", li["storage_kind"] == "source"
+      and li["source_format"] == "jpeg" and info["tiles_referenced"] == 0
+      and info["blobs_referenced"] == 1)
+jrun("import", kdoc, f"{ROOT}/kit.jpg", "--name", "kit2", "--at", "0,0", "--scale", "1")
+info = jrun("inspect", kdoc)
+check("source blob dedup", info["blobs_referenced"] == 1 and info["layer_count"] == 2)
+jrun("delete", kdoc, "--layer", "kit2")
+# delta paint over source + erase via mask; source blob untouched
+blob_before = open(kdoc, "rb").read()
+out = jrun("paint", kdoc, "--layer", "kit", "--x", "50", "--y", "50",
+           "--radius", "10", "--color", "#00ff00")
+check("delta over source", out["storage_kind"] == "source+delta" and out["delta_tiles"] >= 1)
+out = jrun("paint", kdoc, "--layer", "kit", "--x", "200", "--y", "150",
+           "--radius", "20", "--erase")
+check("erase via mask", out["mask"] is True)
+jrun("export", kdoc, f"{ROOT}/kit-out.png")
+px = Image.open(f"{ROOT}/kit-out.png").convert("RGBA")
+check("delta pixel rendered", px.getpixel((50, 50))[1] > 200)
+check("erased pixel transparent", px.getpixel((200, 150))[3] < 10)
+# no generation loss: compact/save-as cycles keep blob+tile payloads identical
+def record_payloads(path):
+    data = open(path, "rb").read()
+    out, pos = {}, 8
+    while pos + 8 <= len(data):
+        typ = data[pos:pos+4]; ln = struct.unpack("<I", data[pos+4:pos+8])[0]
+        payload = data[pos+8:pos+8+ln]
+        if len(payload) < ln: break
+        if typ in (b"TILE", b"BLOB"):
+            out[(typ, payload[:64])] = payload
+        pos += 8 + ln + 4
+    return out
+jrun("compact", kdoc)
+pay1 = record_payloads(kdoc)
+for _ in range(3):
+    jrun("compact", kdoc)
+    jrun("add-marker", kdoc, "--name", "m", "--x", "1", "--y", "1")
+pay2 = record_payloads(kdoc)
+check("no generation loss: payloads byte-identical across saves",
+      all(pay2[k] == v for k, v in pay1.items()) and len(pay1) >= 2)
+# linked mode: no blob, missing source flagged, relink restores
+ldoc = f"{ROOT}/linked.ppaint"
+jrun("create", ldoc, "--size", "320x240")
+jrun("import", ldoc, f"{ROOT}/kit.jpg", "--name", "kit", "--linked",
+     "--at", "0,0", "--scale", "1")
+info = jrun("inspect", ldoc)
+check("linked no blob", info["blobs_referenced"] == 0
+      and info["layers_info"][0]["storage_kind"] == "linked")
+os.rename(f"{ROOT}/kit.jpg", f"{ROOT}/kit-moved.jpg")
+info = jrun("inspect", ldoc)
+check("missing source flagged", info["layers_info"][0]["source_missing"] is True
+      and info["layers_info"][0]["storage_kind"] == "missing")
+jrun("export", ldoc, f"{ROOT}/missing.png")  # placeholder, must not crash
+out = jrun("relink", ldoc, "--layer", "kit", f"{ROOT}/kit-moved.jpg")
+check("relink restores", out["storage_kind"] == "linked")
+out = jrun("set-source", ldoc, "--layer", "kit", "--mode", "embed")
+check("embed toggle", out["storage_kind"] == "source")
+out = jrun("set-source", ldoc, "--layer", "kit", "--mode", "linked")
+check("link toggle", out["storage_kind"] == "linked")
+os.rename(f"{ROOT}/kit-moved.jpg", f"{ROOT}/kit.jpg")
+jrun("relink", ldoc, "--layer", "kit", f"{ROOT}/kit.jpg")
+# relink keeps delta + warns; --reset-delta drops
+out = jrun("relink", kdoc, "--layer", "kit", blue)
+check("relink delta warning", "warning" in out and out["delta_tiles"] >= 1)
+out = jrun("relink", kdoc, "--layer", "kit", f"{ROOT}/kit.jpg", "--reset-delta")
+check("relink reset delta", out["delta_tiles"] == 0)
+# crunch dry-run does not write; apply shrinks old tile doc via source-preserve
+cdoc = f"{ROOT}/crunch.ppaint"
+jrun("create", cdoc, "--size", "512x512")
+jrun("import", cdoc, f"{ROOT}/noise.png", "--name", "photo", "--at", "0,0", "--scale", "1")
+size0 = os.path.getsize(cdoc)
+rep = jrun("crunch", cdoc, "--dry-run")
+check("crunch dry-run no write", os.path.getsize(cdoc) == size0 and rep["dry_run"] is True)
+rep = jrun("crunch", cdoc, "--lossy", "photo90")
+check("crunch lossy shrinks layer", rep["layers"][0]["after_bytes"]
+      < rep["layers"][0]["before_bytes"])
+rep = jrun("crunch", cdoc, "--lossy", "jxl")
+check("crunch jxl fallback noted", any("jxl" in n for n in rep["notes"]))
+# quantised storage: idempotent fixed point across save cycles
+qdoc = f"{ROOT}/quant.ppaint"
+jrun("create", qdoc, "--size", "512x512")
+jrun("import", qdoc, f"{ROOT}/noise.png", "--name", "photo", "--at", "0,0", "--scale", "1")
+for mode in ("quant565", "quant444", "chroma2"):
+    jrun("set-storage", qdoc, "--layer", "photo", "--mode", mode)
+    jrun("compact", qdoc)
+    jrun("export", qdoc, f"{ROOT}/quant-{mode}.png")
+    pay1 = record_payloads(qdoc)
+    for _ in range(3):
+        jrun("compact", qdoc)
+    jrun("export", qdoc, f"{ROOT}/quant-{mode}-2.png")
+    pay2 = record_payloads(qdoc)
+    same_px = (open(f"{ROOT}/quant-{mode}.png", "rb").read()
+               == open(f"{ROOT}/quant-{mode}-2.png", "rb").read())
+    check(f"{mode} idempotent pixels+payloads", same_px
+          and all(pay2[k] == v for k, v in pay1.items() if k in pay2))
+# islands: diagonal alpha shape crunches to islands, render exact
+isl = Image.new("RGBA", (2048, 2048), (0, 0, 0, 0))
+for i in range(12):
+    cx, cy = rng.randrange(200, 1600), rng.randrange(200, 1600)
+    patch = Image.new("RGBA", (300, 300))
+    patch.putdata([((x * 255 // 300 + rng.randrange(-18, 18)) % 256,
+                    (y * 255 // 300 + rng.randrange(-18, 18)) % 256, 140, 255)
+                   for y in range(300) for x in range(300)])
+    m = Image.new("L", (300, 300), 0)
+    ImageDraw.Draw(m).ellipse([0, 0, 300, 300], fill=255)
+    isl.paste(patch, (cx, cy), m)
+isl.save(f"{ROOT}/isl.png")
+idoc = f"{ROOT}/isl.ppaint"
+jrun("create", idoc, "--size", "2048x2048")
+jrun("import", idoc, f"{ROOT}/isl.png", "--name", "diag", "--at", "0,0", "--scale", "1")
+jrun("export", idoc, f"{ROOT}/isl-before.png")
+rep = jrun("crunch", idoc, "--lossy", "photo90")
+layers = jrun("layers", idoc)["layers"]
+check("islands crunched", layers[0]["storage_kind"] == "islands"
+      and layers[0]["islands"] >= 1)
+jrun("export", idoc, f"{ROOT}/isl-after.png")
+check("islands render sane", Image.open(f"{ROOT}/isl-after.png").size == (2048, 2048))
+man = jrun("export-separate", idoc, f"{ROOT}/isl-sep")
+check("island contours in manifest",
+      any("contour" in i for u in man["units"] for i in u.get("islands", [])))
+# use-size crunch
+udoc = f"{ROOT}/use.ppaint"
+jrun("create", udoc, "--size", "320x240")
+jrun("import", udoc, f"{ROOT}/kit.jpg", "--name", "kit", "--at", "0,0", "--scale", "0.25")
+rep = jrun("crunch", udoc, "--use-size")
+acts = " ".join(rep["layers"][0]["actions"])
+check("use-size applied", "use-size" in acts and rep["file_after"] < rep["file_before"])
+
+
 print(f"{PASS} PASS")

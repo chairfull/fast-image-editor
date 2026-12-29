@@ -18,6 +18,9 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QMimeData>
+#include <QClipboard>
+#include <QJsonArray>
+#include <QGuiApplication>
 #include <QMouseEvent>
 #include <QOffscreenSurface>
 #include <QSurfaceFormat>
@@ -315,11 +318,15 @@ public:
     }
     void restore(const QJsonObject &m) {
         TileStore keep = doc().tiles;
+        BlobStore keepBlobs = doc().blobs;
+        auto keepSrc = doc().sourceCache;
         QString path = doc().filePath;
         QString err;
         Document nd;
         if (Document::fromManifest(m, nd, &err)) {
             nd.tiles = keep;
+            nd.blobs = keepBlobs;
+            nd.sourceCache = keepSrc;
             nd.filePath = path;
             doc() = nd;
         }
@@ -681,35 +688,8 @@ protected:
     void floodFill(Node *n, QPointF canvasPos) {
         bool ok = false;
         QPointF local = toNodeLocal(n, canvasPos, &ok);
-        if (!ok) return;
-        QImage img = composeRaster(win->doc(), *n);
-        QPoint seed = local.toPoint() - rasterOffset(*n);
-        if (!img.rect().contains(seed)) return;
-        QRgb target = img.pixel(seed);
-        QRgb replacement = win->color.rgba();
-        if (target == replacement) return;
-        QVector<QPoint> stack{seed};
-        QVector<uchar> seen(img.width() * img.height(), 0);
-        auto close = [&](QRgb a, QRgb b) {
-            return qAbs(qRed(a) - qRed(b)) < 24 && qAbs(qGreen(a) - qGreen(b)) < 24 &&
-                   qAbs(qBlue(a) - qBlue(b)) < 24 && qAbs(qAlpha(a) - qAlpha(b)) < 24;
-        };
-        while (!stack.isEmpty()) {
-            QPoint pt = stack.takeLast();
-            int idx = pt.y() * img.width() + pt.x();
-            if (seen[idx]) continue;
-            seen[idx] = 1;
-            if (!close(img.pixel(pt), target)) continue;
-            img.setPixel(pt, replacement);
-            if (pt.x() > 0) stack.append({pt.x() - 1, pt.y()});
-            if (pt.x() + 1 < img.width()) stack.append({pt.x() + 1, pt.y()});
-            if (pt.y() > 0) stack.append({pt.x(), pt.y() - 1});
-            if (pt.y() + 1 < img.height()) stack.append({pt.x(), pt.y() + 1});
-        }
-        Node tmp = *n;
-        sliceIntoTiles(win->doc(), tmp, img);
-        n->tiles = tmp.tiles;
-        refreshItems();
+        if (ok && floodFillLayer(win->doc(), *n, local, win->color))
+            refreshItems();
     }
     void mouseMoveEvent(QMouseEvent *e) override {
         QPointF delta = e->position() - lastPos;
@@ -1109,9 +1089,18 @@ void MainWin::refreshLayers() {
                 rows.append({n.id, parentId, n.type, depth});
                 QString indent(depth * 2, ' ');
                 QString fold = n.type == "group" ? (folded.contains(n.id) ? "▸" : "▾") : " ";
+                QString kind;
+                if (n.type == "raster") {
+                    QString k = storageKind(doc(), n);
+                    kind = k == "source" ? " [src]"
+                           : k == "source+delta" ? " [src+Δ]"
+                           : k == "linked" || k == "linked+delta" ? " [link]"
+                           : k == "missing" ? " [missing!]"
+                           : k == "islands" ? " [isl]" : "";
+                }
                 QString label = QString("%1%2 %3 %4%5")
                                     .arg(indent, fold, n.visible ? "◉" : "○", n.name,
-                                         n.type == "raster" ? "" : " [" + n.type + "]");
+                                         n.type == "raster" ? kind : " [" + n.type + "]");
                 auto *item = new QListWidgetItem(label, layerList);
                 item->setData(Qt::UserRole, n.id);
                 item->setData(Qt::UserRole + 1, int(rows.size()) - 1);
@@ -1398,7 +1387,11 @@ int runGui(const GuiOptions &opts) {
     win.storageBox->addItem("lossless", "lossless");
     win.storageBox->addItem("photo95 lossy", "photo95");
     win.storageBox->addItem("photo90 lossy", "photo90");
-    win.storageBox->setToolTip("Tile storage quality; lossy shrinks photo layers");
+    win.storageBox->addItem("quant565", "quant565");
+    win.storageBox->addItem("quant555", "quant555");
+    win.storageBox->addItem("quant444", "quant444");
+    win.storageBox->addItem("chroma2", "chroma2");
+    win.storageBox->setToolTip("Tile storage; photo = lossy once, quant/chroma = idempotent grid, no generation loss");
     form->addRow("Storage", win.storageBox);
     win.opacitySlider = new QSlider(Qt::Horizontal, side);
     win.opacitySlider->setRange(0, 100);
@@ -1496,7 +1489,51 @@ int runGui(const GuiOptions &opts) {
                              menu.addAction("Open symbol", &win, [&win, n]() {
                                  win.openSymbolTab(n->symbolId);
                              });
-                         menu.addAction("Group", &win, [&win]() { win.groupSelected(); });
+                         if (n && n->type == "raster") {
+                            menu.addAction("Relink…", &win, [&win]() {
+                                Node *sel = win.selectedNode();
+                                if (!sel) return;
+                                QString f = QFileDialog::getOpenFileName(
+                                    &win, "Relink source", {},
+                                    "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif);;All (*)");
+                                if (f.isEmpty()) return;
+                                bool reset = false;
+                                if (!sel->deltaTiles.isEmpty()) {
+                                    auto btn = QMessageBox::question(
+                                        &win, "Relink",
+                                        "Delta edits over the new source?",
+                                        QMessageBox::Yes | QMessageBox::No |
+                                            QMessageBox::Cancel,
+                                        QMessageBox::Yes);
+                                    if (btn == QMessageBox::Cancel) return;
+                                    reset = btn == QMessageBox::No;
+                                }
+                                win.snapshot();
+                                QString e;
+                                if (!relinkLayer(win.doc(), *sel, f, &e, reset))
+                                    QMessageBox::warning(&win, "photon-paint", e);
+                                win.refreshAll();
+                            });
+                            if (n->linked)
+                                menu.addAction("Embed source", &win, [&win]() {
+                                    win.snapshot();
+                                    QString e;
+                                    if (Node *sel = win.selectedNode();
+                                        sel && !setSourceMode(win.doc(), *sel, "embed", &e))
+                                        QMessageBox::warning(&win, "photon-paint", e);
+                                    win.refreshAll();
+                                });
+                            else if (!n->sourcePath.isEmpty())
+                                menu.addAction("Link source (no embed)", &win, [&win]() {
+                                    win.snapshot();
+                                    QString e;
+                                    if (Node *sel = win.selectedNode();
+                                        sel && !setSourceMode(win.doc(), *sel, "linked", &e))
+                                        QMessageBox::warning(&win, "photon-paint", e);
+                                    win.refreshAll();
+                                });
+                        }
+                        menu.addAction("Group", &win, [&win]() { win.groupSelected(); });
                          if (n && n->type == "group")
                              menu.addAction("Ungroup", &win, [&win]() { win.ungroupSelected(); });
                          menu.addAction("Duplicate", &win, [&win]() {
@@ -1622,7 +1659,58 @@ int runGui(const GuiOptions &opts) {
         if (!exportSeparate(win.doc(), dir, &e)) QMessageBox::warning(&win, "photon-paint", e);
         else win.setStatus("exported layers to " + dir);
     });
+    auto crunchAction = [&win](const QString &lossy, bool useSize) {
+        CrunchOpts opts;
+        opts.lossy = lossy;
+        opts.useSize = useSize;
+        opts.dryRun = true;
+        QString e;
+        QJsonObject dry = crunchDocument(win.doc(), opts, &e);
+        auto fmt = [](qint64 b) {
+            return b >= 1048576 ? QString::number(b / 1048576.0, 'f', 2) + " MiB"
+                                : QString::number(b / 1024.0, 'f', 1) + " KiB";
+        };
+        QStringList lines;
+        lines << QString("Stored: %1 -> %2%3")
+                     .arg(fmt(dry["before_bytes"].toVariant().toLongLong()),
+                          fmt(dry["after_bytes_estimate"].toVariant().toLongLong()),
+                          lossy.isEmpty() ? "" : " (lossy " + lossy + ")");
+        for (auto v : dry["layers"].toArray()) {
+            QJsonObject l = v.toObject();
+            QStringList acts;
+            for (auto a : l["actions"].toArray()) acts.append(a.toString());
+            lines << QString("%1 [%2] %3 -> %4%5")
+                         .arg(l["name"].toString(), l["kind_after"].toString(),
+                              fmt(l["before_bytes"].toVariant().toLongLong()),
+                              fmt(l["after_bytes"].toVariant().toLongLong()),
+                              acts.isEmpty() ? "" : " — " + acts.join(", "));
+        }
+        for (auto v : dry["notes"].toArray()) lines.append(v.toString());
+        if (QMessageBox::question(&win, "Crunch", lines.join("\n") + "\n\nApply?",
+                                  QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes)
+            return;
+        win.snapshot();
+        opts.dryRun = false;
+        crunchDocument(win.doc(), opts, &e);
+        win.touch();
+        win.refreshAll();
+        win.setStatus("crunched (save to shrink file)");
+    };
+    fileMenu->addAction("Crunch…", &win, [crunchAction]() { crunchAction("", false); });
+    fileMenu->addAction("Crunch photo90 (lossy)…", &win,
+                        [crunchAction]() { crunchAction("photo90", false); });
+    fileMenu->addAction("Crunch use-size…", &win,
+                        [crunchAction]() { crunchAction("", true); });
     auto *editMenu = win.menuBar()->addMenu("Edit");
+    editMenu->addAction("Paste as layer", QKeySequence::Paste, &win, [&win]() {
+        QImage img = QGuiApplication::clipboard()->image();
+        if (img.isNull()) { win.setStatus("clipboard has no image"); return; }
+        win.snapshot();
+        Node n = importImageDataAsLayer(win.doc(), img, "pasted");
+        win.viewSym()->nodes.append(n);
+        win.selected = n.id;
+        win.refreshAll();
+    });
     editMenu->addAction("Undo", QKeySequence::Undo, &win, [&win]() {
         Session &s = win.session();
         if (s.undoStack.isEmpty()) return;
@@ -1714,6 +1802,20 @@ int runGui(const GuiOptions &opts) {
     }
     win.applyWsToUi();
     win.refreshAll();
+    if (opts.crunchReport) {
+        CrunchOpts co;
+        co.dryRun = true;
+        QString e;
+        QJsonObject dry = crunchDocument(win.doc(), co, &e);
+        auto fmt = [](qint64 b) {
+            return b >= 1048576 ? QString::number(b / 1048576.0, 'f', 2) + " MiB"
+                                : QString::number(b / 1024.0, 'f', 1) + " KiB";
+        };
+        win.setStatus(QString("crunch dry-run: %1 -> %2 stored, %3 layers")
+                          .arg(fmt(dry["before_bytes"].toVariant().toLongLong()),
+                               fmt(dry["after_bytes_estimate"].toVariant().toLongLong()))
+                          .arg(dry["layers"].toArray().size()));
+    }
     win.show();
     QTimer::singleShot(0, &win, [&win]() {
         if (!win.tab().ws.fitted) win.canvas->fit();

@@ -57,6 +57,14 @@ struct Placement {
     QJsonObject toJson() const;
     static Placement fromJson(const QJsonObject &o);
 };
+struct Island {
+    int x = 0, y = 0, w = 0, h = 0;
+    QString hash; // tile-store image of the trimmed island rect
+    QVector<QPointF> contour; // alpha outline, island-local coords
+    bool alphaContour = false; // alpha comes from contour; stored RGB opaque
+    QJsonObject toJson() const;
+    static Island fromJson(const QJsonObject &o);
+};
 struct Node {
     QString id, name, type = "raster"; // raster|group|instance|stamp|marker
     bool visible = true;
@@ -75,6 +83,12 @@ struct Node {
     int contentW = 0, contentH = 0;
     QString sourcePath, sourceHash;
     bool linked = false;
+    // source-preserving kitbash: original encoded bytes in blob store;
+    // tiles empty, pixel edits land in deltaTiles, erase in mask.
+    QString sourceBlob, sourceFormat, sourceQuality; // quality: original|photo95|photo90
+    int sourceOrigW = 0, sourceOrigH = 0; // pre use-size dims, 0 = content dims
+    QMap<QString, QString> deltaTiles;
+    QVector<Island> islands; // crunched alpha islands (instead of tiles)
     QMap<QString, QString> maskTiles;
     bool maskEnabled = false, maskInvert = false;
     // group
@@ -116,12 +130,26 @@ struct TileStore {
     void clearCache() { cache.clear(); }
 };
 
+struct BlobStore {
+    QHash<QString, QByteArray> cache; // hash -> encoded source bytes
+    QHash<QString, QString> formats;
+    QHash<QString, QPair<qint64, qint64>> fileOffsets;
+    QSet<QString> inFile;
+    QString filePath;
+    QByteArray get(const QString &hash);
+    QString put(const QByteArray &bytes, const QString &format); // content-addressed
+    qint64 bytesOf(const QString &hash);
+};
+
 struct Document {
     QString name = "untitled";
     int w = 1920, h = 1080;
     QString rootId;
     QVector<Symbol> symbols;
     TileStore tiles;
+    BlobStore blobs;
+    QHash<QString, QImage> sourceCache; // decoded source images by blob/path key
+    QString sourceDefault = "embed"; // embed|linked (import default)
     QString storageDefault = "lossless"; // lossless|photo95|photo90
     QString filePath;
     int generation = 0;
@@ -133,6 +161,7 @@ struct Document {
     QJsonObject manifest() const;
     static bool fromManifest(const QJsonObject &o, Document &doc, QString *err);
     QSet<QString> referencedTiles() const;
+    QSet<QString> referencedBlobs() const;
 };
 
 Document makeDocument(const QString &name, int w, int h);
@@ -159,7 +188,16 @@ bool validateDag(const Document &doc, QString *err);
 // kit-bash
 Node importImageAsLayer(Document &doc, const QString &path, bool linked, QString *err,
                         int fitW = 0, int fitH = 0);
-bool relinkLayer(Document &doc, Node &node, const QString &path, QString *err);
+Node importImageDataAsLayer(Document &doc, const QImage &img, const QString &name);
+bool relinkLayer(Document &doc, Node &node, const QString &path, QString *err,
+                 bool resetDelta = false);
+// embed <-> link toggle for a source layer; err if no source to embed/link
+bool setSourceMode(Document &doc, Node &node, const QString &mode, QString *err);
+bool hasSourceBase(const Node &node); // blob or linked source present
+bool sourceMissing(Document &doc, const Node &node);
+QString storageKind(Document &doc, const Node &node); // source|source+delta|linked|missing|tiles|islands|empty
+qint64 nodeStoredBytes(Document &doc, const Node &node);
+bool floodFillLayer(Document &doc, Node &node, QPointF localPos, QColor color);
 void sliceIntoTiles(Document &doc, Node &node, const QImage &img);
 QImage composeRaster(Document &doc, const Node &node); // bbox image, mask applied; offset via rasterOffset
 QPoint rasterOffset(const Node &node);
@@ -193,6 +231,15 @@ bool loadDocument(const QString &path, Document &doc, QString *err);
 bool extractPreview(const QString &path, const QString &outPath, QString *err, qint64 *previewBytes = nullptr);
 QJsonObject inspectDocument(const QString &path, QString *err);
 bool unpackDocument(const QString &path, const QString &outDir, QString *err);
+
+// crunch: best storage per layer (source-preserve, dedup, prune, islands,
+// alpha-aware lossy, use-size). Lossy steps only when opts.lossy set.
+struct CrunchOpts {
+    QString lossy; // ""|photo90|photo95|jxl (jxl: reported unsupported, webp fallback)
+    bool useSize = false;
+    bool dryRun = false;
+};
+QJsonObject crunchDocument(Document &doc, const CrunchOpts &opts, QString *err);
 
 // export
 bool exportFlatten(Document &doc, const QString &outPath, QString *err);

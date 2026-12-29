@@ -7,7 +7,13 @@ Fast image editor for games. Kit-bashing first, agents first.
 - Tabs per project/symbol, each remembering its workspace. Symbol = flat
   layers; group = one level inside a symbol; deeper = symbol.
 - Layers/symbols/instances/stamps/markers; export separate, flattened, or data.
-- Tile storage per layer: lossless, or photo95/photo90 lossy for photo layers.
+- Kitbash layers keep their original JPEG/WebP/AVIF/JXL bytes (deduped);
+  paint lands in delta tiles, erase in a mask. Linked mode stores no bytes.
+- Crunch (File menu / `crunch` CLI): best storage per layer, dry-run report.
+  Storage per layer: lossless, photo95/photo90 (lossy once, explicit), or
+  quant565/555/444/chroma2 (idempotent grid — re-saving never degrades).
+- No generation loss: settled blobs/tiles are copied byte-identical across
+  save/compact/save-as; only edited tiles re-encode.
 - Non-destructive filters, GPU in GUI, CPU for headless export.
 - `.ppaint`: sparse deduplicated tiles, incremental save. [FORMAT.md](FORMAT.md)
 - Every GUI op is a CLI op: `photon-paint help`
@@ -19,6 +25,7 @@ Fast image editor for games. Kit-bashing first, agents first.
 ./build.sh          # build only
 python3 tests/run_tests.py ./build/photon-paint
 tools/bench.sh      # format/boot/edit benchmarks (real Krita if installed)
+python3 tools/bench-crunch.py  # source-preserve/islands/quant sizes
 ```
 
 Qt6 Widgets + OpenGL, zstd. MIT (provisional).

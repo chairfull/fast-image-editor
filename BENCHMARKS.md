@@ -62,3 +62,40 @@ Photo boot composes/uploads 12 full layers; lazy tile textures are future work.
 
 GPU numbers are software-rendered; on the R9 the filter chain should be
 far faster. Re-run tools/bench.sh there for real Krita + GPU numbers.
+
+## Slice 3 crunch (VM, 2026-12-29)
+Run: `python3 tools/bench-crunch.py ./build/photon-paint bench-out/crunch`.
+Kitbash doc: 12 JPEG q90 1920×1080 gradient+noise(σ9) sources imported,
+transformed/filtered, 1 brush-edited (delta) layer. Source JPEGs 6.85 MiB.
+
+| storage | .ppaint | crunch time (VM) |
+|---|---|---|
+| source-preserved (original JPEG blobs) | **7.00 MiB** | — (import only) |
+| tile lossless (PNG imports) | 49.18 MiB | — |
+| crunch photo90 | 7.30 MiB | 30.9 s |
+| crunch quant565 | 27.74 MiB | 80.1 s |
+| crunch quant555 | 24.39 MiB | 66.6 s |
+| crunch quant444 | 13.88 MiB | 58.2 s |
+| crunch chroma2 | 32.55 MiB | 172.1 s |
+
+Source-preservation beats even photo90 tile storage for kitbash, at zero
+quality cost. Quantised modes are idempotent fixed points (test-verified
+byte/pixel-identical across save cycles) but far larger than lossy;
+chroma2 is slow and not recommended on this evidence. Inspect: source
+96 ms / tiles 52 ms. Export PNG: source 4852 ms / tiles 6228 ms (median 3).
+
+Sparse islands: 8192×8192, 14 diagonal photo-textured triangle islands,
+one PNG layer: 9.19 MiB as embedded source blob → lossless island crunch
+3.38 MiB stored (12 islands, dry-run estimate) → photo90 island crunch
+**1.11 MiB** file. Islands only apply when measurably smaller; rejected
+candidates are reported with bytes.
+
+Not adopted: JXL storage (lossless measured no win: 44.66 MiB e3 vs
+43.58 tile choice; lossy d1.0 4.91 MiB but libjxl here has no headers/
+unversioned soname — dlopen encoder too fragile; `crunch --lossy jxl`
+reports this and falls back to photo90). AVIF: source-preserve supported
+(decode via ffmpeg if no Qt plugin); AVIF crunch storage not adopted —
+bench-layer AV1 numbers (SVT crf35: 0.07 MiB/12 layers, α dropped) are
+inflated by smooth-gradient content; needs realistic-detail + alpha +
+FX-6300 encode-heat measurement first. WebP near-lossless measured
+42.15 MiB — no win, not chased.

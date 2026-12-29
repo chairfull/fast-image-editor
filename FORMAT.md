@@ -8,6 +8,9 @@ record  type[4]  u32le len  payload  u32le crc32(payload)
   TILE  hash[64 ascii] u16le w u16le h codec[1] payload
         codec 1 = zstd(PNG-Sub-filtered RGBA8888)   (v1 files: only this)
         codec 2 = WebP lossless   codec 3 = WebP lossy (photo storage)
+        codec 4/5 = constant-alpha byte + WebP lossy/lossless (RGB opaque)
+        codec 6 = flat colour, 4 bytes RGBA fill w x h
+  BLOB  hash[64 ascii] fmtlen[1] fmt bytes   (original source image)
   PREV  codec[1] ('W' webp | 'P' png) preview image, max 512px
   MANI  JSON manifest (below)
 ```
@@ -17,11 +20,38 @@ record  type[4]  u32le len  payload  u32le crc32(payload)
 - New lossless tiles: Sub+zstd vs WebP-lossless, smaller stored (WebP only
   tried when zstd ratio is poor; flat tiles stay zstd). Encode is parallel.
 - Storage quality per raster layer / document default:
-  `lossless|photo95|photo90` (node `storage`, manifest `storage`).
+  `lossless|photo95|photo90|quant565|quant555|quant444|chroma2`
+  (node `storage`, manifest `storage`).
   Lossy tiles are WebP q95/q90; tile identity becomes the *decoded* pixels,
   so a settled lossy tile is never re-encoded (no generation loss) — its
   stored bytes are copied verbatim on compact/save-as. Switching quality
   re-encodes that layer's tiles on next save. Masks always lossless.
+  Quantised modes land pixels on a fixed grid (RGB565/555/444, or half-res
+  chroma + full luma/alpha) then encode losslessly: a fixed point, so any
+  number of saves keeps identical pixels. Alpha-aware lossy encode zeroes/
+  quantises RGB under ~zero alpha (invisible); lossless never alters pixels.
+- **No generation loss, guaranteed:** settled blobs/tiles are copied
+  byte-identical across save/compact/save-as (test-verified). Lossy
+  conversion is one-time and explicit (storage mode / crunch flag); editing
+  a lossy tile re-encodes only that tile.
+- Source-preserving kitbash: imported JPEG/WebP/AVIF/JXL (or small PNG)
+  layers store the original encoded bytes as a content-addressed BLOB,
+  deduplicated across layers; no pixel tiles. Transform/flip/blend/filters/
+  mask stay non-destructive; brush/fill edits land in sparse `delta_tiles`
+  over the source, erase lands in the mask. Linked layers store no bytes
+  (path+hash; missing source renders a magenta placeholder, relink fixes).
+  Paste stores the smaller of PNG / WebP-q95 blob (quality labelled).
+  AVIF/JXL decode via ffmpeg when no Qt plugin (optional dependency);
+  AVIF/JXL *storage* not adopted: JXL lossless measured no win, lossy
+  encode/dependency cost not yet justified vs WebP + source-preservation.
+- Crunch (`crunch` CLI / File menu, `--dry-run` reports first): per layer
+  source-preserve conversion (unedited tile layers with source on disk),
+  dedup, prune tiles outside canvas / fully masked out, quadtree/component
+  alpha islands where measurably smaller (trimmed rect + alpha contour;
+  hard-edge islands in lossy modes store RGB opaque + contour alpha),
+  optional lossy/quant storage, optional store-at-use-size (downscaled
+  source, original dims kept; linked = relink restores, embedded =
+  destructive, labelled). Islands edit via delta tiles; repack on crunch.
 - Save appends only new tiles + preview + manifest; unedited tile records
   are never rewritten. `compact` rewrites with referenced tiles only,
   re-encoding lossless tiles stronger and keeping the smaller result.
@@ -42,7 +72,9 @@ scale, rotation, flip, frame, variant_group, variant_option, filters[]}`
 plus per type:
 
 - `raster`: `tiles{"tx,ty": hash}`, `content[w,h]`, optional
-  `source/source_hash/linked`, `mask_tiles/mask_enabled/mask_invert`,
+  `source/source_hash/linked`, `source_blob/source_format/source_quality`,
+  `source_orig[w,h]`, `delta_tiles{}`, `islands[{x,y,w,h,hash,contour,
+  alpha_contour}]`, `mask_tiles/mask_enabled/mask_invert`,
   `storage` (absent = inherit document default)
 - `group`: `children[]` — one level only; children are flat nodes.
   Deeper structure is a symbol (named, reusable, own size/origin/variants/
