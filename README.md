@@ -55,7 +55,17 @@ Fast image editor for games. Kit-bashing first, agents first.
   GPU warp on canvas, CPU warp on export; quad in export manifest.
 - Non-destructive filters, GPU in GUI, CPU for headless export.
 - `.ppaint`: sparse deduplicated tiles, incremental save. [FORMAT.md](FORMAT.md)
-- Every GUI op is a CLI op: `photon-paint help`
+- Drop files on canvas/tabs/layers/library: popup asks what to do
+  (kitbash here/linked, new tab, replace source, mask, symbol, import
+  shapes/symbols, link font, model node, palette gpl/json; unknown =
+  reported, ignored). Placed at the drop point / into the group / on that
+  tab. Ctrl = here, Shift = new tab, Esc cancels; Remember per file type
+  (View > Reset drop choices). Paste stays instant, no popup.
+- Lazy tiles: first frame shows the embedded preview; only viewport
+  tiles decode (3 threads, capped caches), pan/zoom streams the rest.
+  Export/save/edit always full-res exact. `--bench-sharp DOC` measures it.
+- Every GUI op is a CLI op: `photon-paint help` (`drop-plan`,
+  `import-symbols`, `palette --load`, `lazy-check` included)
 - Photon integration: [docs/photon-connector.md](docs/photon-connector.md)
 
 ## Build

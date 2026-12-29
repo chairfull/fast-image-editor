@@ -11,6 +11,7 @@
 #include <QElapsedTimer>
 #include <QFileDialog>
 #include <QFormLayout>
+#include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QListWidget>
@@ -54,6 +55,9 @@
 #include <QFontDatabase>
 #include <QPlainTextEdit>
 #include <cmath>
+#include <QThreadPool>
+#include <QRunnable>
+#include <atomic>
 
 using namespace pp;
 
@@ -247,6 +251,9 @@ struct Session {
     QString path;
     bool dirty = false;
     QVector<QJsonObject> undoStack, redoStack;
+    // lazy tile streaming: generation cancels stale decode jobs
+    std::atomic<int> streamGen{0};
+    QSet<QString> streamInFlight; // tile hashes / source keys (main thread)
 };
 struct Tab {
     std::shared_ptr<Session> s;
@@ -258,6 +265,8 @@ class LayerList : public QListWidget {
 public:
     std::function<void(const QStringList &, int, int)> onDrop; // ids, row, 0 above/1 on/2 below
     std::function<void(const QColor &, int)> onColorDrop; // palette colour, row
+    std::function<void(const QStringList &, const QPoint &, int, Qt::KeyboardModifiers)>
+        onFileDrop; // files, global pos, row, mods
     explicit LayerList(QWidget *p) : QListWidget(p) {
         setSelectionMode(QAbstractItemView::ExtendedSelection);
         setDragEnabled(true);
@@ -268,16 +277,28 @@ public:
     }
 protected:
     void dragEnterEvent(QDragEnterEvent *e) override {
-        if (e->mimeData()->text().startsWith("photon-color:"))
+        if (e->mimeData()->text().startsWith("photon-color:") ||
+            e->mimeData()->hasUrls())
             e->acceptProposedAction();
         else QListWidget::dragEnterEvent(e);
     }
     void dragMoveEvent(QDragMoveEvent *e) override {
-        if (e->mimeData()->text().startsWith("photon-color:"))
+        if (e->mimeData()->text().startsWith("photon-color:") ||
+            e->mimeData()->hasUrls())
             e->acceptProposedAction();
         else QListWidget::dragMoveEvent(e);
     }
     void dropEvent(QDropEvent *e) override {
+        if (e->mimeData()->hasUrls() && onFileDrop) {
+            QStringList files;
+            for (auto &url : e->mimeData()->urls())
+                if (!url.toLocalFile().isEmpty()) files.append(url.toLocalFile());
+            QListWidgetItem *target = itemAt(e->position().toPoint());
+            e->acceptProposedAction();
+            onFileDrop(files, mapToGlobal(e->position().toPoint()),
+                       target ? row(target) : -1, e->modifiers());
+            return;
+        }
         if (e->mimeData()->text().startsWith("photon-color:")) {
             QColor c(e->mimeData()->text().mid(13));
             QListWidgetItem *target = itemAt(e->position().toPoint());
@@ -302,9 +323,32 @@ protected:
 };
 class LibraryList : public QListWidget {
 public:
+    std::function<void(const QStringList &, const QPoint &, Qt::KeyboardModifiers)>
+        onFileDrop;
     explicit LibraryList(QWidget *p) : QListWidget(p) {
         setDragEnabled(true);
+        setAcceptDrops(true);
         setIconSize(QSize(44, 44));
+    }
+protected:
+    void dragEnterEvent(QDragEnterEvent *e) override {
+        if (e->mimeData()->hasUrls()) e->acceptProposedAction();
+        else QListWidget::dragEnterEvent(e);
+    }
+    void dragMoveEvent(QDragMoveEvent *e) override {
+        if (e->mimeData()->hasUrls()) e->acceptProposedAction();
+        else QListWidget::dragMoveEvent(e);
+    }
+    void dropEvent(QDropEvent *e) override {
+        if (e->mimeData()->hasUrls() && onFileDrop) {
+            QStringList files;
+            for (auto &url : e->mimeData()->urls())
+                if (!url.toLocalFile().isEmpty()) files.append(url.toLocalFile());
+            e->acceptProposedAction();
+            onFileDrop(files, mapToGlobal(e->position().toPoint()), e->modifiers());
+            return;
+        }
+        QListWidget::dropEvent(e);
     }
 protected:
     QMimeData *mimeData(const QList<QListWidgetItem *> &items) const override {
@@ -398,6 +442,10 @@ public:
         connect(wsTimer, &QTimer::timeout, this, [this]() { saveWs(tab()); });
         playTimer = new QTimer(this);
         connect(playTimer, &QTimer::timeout, this, [this]() { playStep(); });
+    }
+    ~MainWin() override {
+        for (auto &t : tabs) t.s->streamGen++; // cancel stale decode jobs
+        QThreadPool::globalInstance()->waitForDone(3000);
     }
     Tab &tab() { return tabs[cur]; }
     Session &session() { return *tab().s; }
@@ -514,6 +562,24 @@ public:
                       const QString &afterId = {});
     void dropColorOnLayers(const QColor &c, int row);
     void addPrimitive(const QString &kind);
+    // drop popup
+    struct DropTarget {
+        QString kind = "canvas"; // canvas|tabbar|layers|library
+        QPointF canvasPos; // canvas coords (canvas drops)
+        QString groupId; // drop into this group
+        int tabIndex = -1; // tabbar drop: switch there first
+    };
+    void handleFileDrop(const QStringList &files, const QPoint &globalPos,
+                        DropTarget target, Qt::KeyboardModifiers mods);
+    void applyDropAction(const QString &category, const QString &action,
+                         const QStringList &files, const DropTarget &target);
+    void scheduleStream(const QVector<LazyMissing> &missing);
+    void benchSharpCheck();
+    QTimer *streamRefreshTimer = nullptr;
+    QTimer *thumbTimer = nullptr;
+    bool benchSharpDone = false;
+    qint64 benchFirstFrameMs = 0, benchPanStartMs = 0;
+    int benchStage = 0; // 0 first frame, 1 sharp, 2 pan-sharp
 protected:
     void closeEvent(QCloseEvent *e) override;
     void keyPressEvent(QKeyEvent *e) override;
@@ -527,7 +593,12 @@ public:
     QPointF pan{40, 40};
     QVector<DrawItem> items;
     QVector<PlacedMarker> markers;
+    QVector<LazyMissing> missing; // tiles still streaming for this viewport
     QHash<qint64, GLuint> texCache;
+    QVector<qint64> texOrder; // LRU
+    QElapsedTimer uploadClock;
+    bool uploadDeferred = false;
+    QTimer *viewRefreshTimer = nullptr;
     GLuint fboCache[2] = {0, 0}, fboTexCache[2] = {0, 0};
     QSize fboSize;
     QOpenGLShaderProgram plain, filterProg;
@@ -554,6 +625,19 @@ public:
         setMouseTracking(true);
         setMinimumSize(480, 360);
         setFocusPolicy(Qt::StrongFocus);
+        viewRefreshTimer = new QTimer(this);
+        viewRefreshTimer->setSingleShot(true);
+        viewRefreshTimer->setInterval(40);
+        connect(viewRefreshTimer, &QTimer::timeout, this, [this]() { refreshItems(); });
+    }
+    void scheduleViewRefresh() { // pan/zoom/resize: stream new viewport tiles
+        if (!viewRefreshTimer->isActive()) viewRefreshTimer->start();
+    }
+    QRectF viewportCanvas() const {
+        QPointF tl = toCanvas(QPointF(0, 0));
+        QPointF br = toCanvas(QPointF(width(), height()));
+        double m = 256.0; // one tile margin
+        return QRectF(tl, br).normalized().adjusted(-m, -m, m, m);
     }
     int frameForView() {
         Symbol *s = win->viewSym();
@@ -572,12 +656,17 @@ public:
         return -1;
     }
     void refreshItems() {
-        items.clear(); markers.clear();
+        items.clear(); markers.clear(); missing.clear();
         // text/shape/perspective rasterize at zoom scale: crisp, not baked
         double imgScale = win->hasVectorish() ? qBound(0.5, zoom, 3.0) : 1.0;
+        LazyOptions lazy;
+        lazy.viewport = viewportCanvas();
+        lazy.missing = &missing;
         if (Symbol *s = win->viewSym())
             collectItems(win->doc(), *s, QTransform(), 1.0, win->tab().ws.variantChoices,
-                         frameForView(), 0, items, &markers, imgScale);
+                         frameForView(), 0, items, &markers, imgScale, &lazy);
+        if (!missing.isEmpty()) win->scheduleStream(missing);
+        else win->benchSharpCheck();
         update();
     }
     void updateItemFilters(const QString &name, const QVector<Filter> &fs) {
@@ -610,9 +699,17 @@ protected:
         qint64 key = imgIn.cacheKey();
         auto it = texCache.find(key);
         if (it != texCache.end()) return it.value();
-        if (texCache.size() > 200) {
-            for (auto t : texCache) glDeleteTextures(1, &t);
-            texCache.clear();
+        // upload budget per frame: defer the rest, preview underlay covers
+        if (uploadClock.isValid() && uploadClock.elapsed() > 10) {
+            uploadDeferred = true;
+            return 0;
+        }
+        if (texCache.size() > 768) { // evict oldest quarter
+            for (int i = 0; i < 192 && !texOrder.isEmpty(); i++) {
+                glDeleteTextures(1, &texCache[texOrder.first()]);
+                texCache.remove(texOrder.first());
+                texOrder.removeFirst();
+            }
         }
         QImage img = imgIn.convertToFormat(QImage::Format_RGBA8888);
         GLuint tex;
@@ -625,10 +722,13 @@ protected:
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, img.width(), img.height(), 0,
                      GL_RGBA, GL_UNSIGNED_BYTE, img.constBits());
         texCache[key] = tex;
+        texOrder.append(key);
         return tex;
     }
     void paintGL() override {
         QElapsedTimer timer; timer.start();
+        uploadClock.start();
+        uploadDeferred = false;
         QPainter p(this);
         p.beginNativePainting();
         glViewport(0, 0, width() * devicePixelRatio(), height() * devicePixelRatio());
@@ -649,8 +749,32 @@ protected:
         quad.draw(0, 0, win->viewW(), win->viewH());
         plain.setUniformValue("uChecker", 0);
         glEnable(GL_BLEND);
+        // embedded preview under streaming tiles (root view, unedited doc)
+        if (!missing.isEmpty() && !win->doc().preview.isNull() &&
+            !win->session().dirty &&
+            win->tab().symbolId == win->doc().rootId) {
+            const QImage &pv = win->doc().preview;
+            GLuint ptex = textureFor(pv);
+            if (ptex) {
+                QTransform pxf = QTransform::fromScale(
+                    double(win->viewW()) / pv.width(),
+                    double(win->viewH()) / pv.height());
+                plain.setUniformValue("uMat", matFromTransform(toNdc) *
+                                                   matFromTransform(view) *
+                                                   matFromTransform(pxf));
+                plain.setUniformValue("uHasClip", 0);
+                plain.setUniformValue("uOpacity", 1.0f);
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, ptex);
+                plain.setUniformValue("uTex", 0);
+                glEnable(GL_BLEND);
+                setBlend("normal");
+                quad.draw(0, 0, pv.width(), pv.height());
+            }
+        }
         for (auto &it : items) {
             GLuint tex = textureFor(it.img);
+            if (!tex) continue; // upload deferred to next frame
             bool hasFilters = false;
             for (auto &f : it.filters) if (f.enabled) hasFilters = true;
             if (hasFilters) {
@@ -682,7 +806,9 @@ protected:
                 plain.setUniformValue("uHasClip", ok ? 1 : 0);
                 plain.setUniformValue("uClipMat", matFromTransform(toClip));
                 glActiveTexture(GL_TEXTURE1);
-                glBindTexture(GL_TEXTURE_2D, textureFor(it.clip));
+                GLuint ctex = textureFor(it.clip);
+                if (!ctex) plain.setUniformValue("uHasClip", 0);
+                glBindTexture(GL_TEXTURE_2D, ctex);
                 plain.setUniformValue("uClip", 1);
                 glActiveTexture(GL_TEXTURE0);
             } else {
@@ -775,18 +901,30 @@ protected:
             }
         }
         p.end();
+        if (uploadDeferred) QTimer::singleShot(0, this, [this]() { update(); });
+        else if (win->opts.benchSharp && win->benchStage > 0 && missing.isEmpty())
+            win->benchSharpCheck();
         if (!win->firstFrameDone) {
             win->firstFrameDone = true;
-            if (win->opts.benchBoot) {
-                printf("%.1f\n", double(QDateTime::currentMSecsSinceEpoch() - win->opts.startMs));
+            win->benchFirstFrameMs =
+                QDateTime::currentMSecsSinceEpoch() - win->opts.startMs;
+            if (win->opts.benchBoot && !win->opts.benchSharp) {
+                printf("%.1f\n", double(win->benchFirstFrameMs));
                 fflush(stdout);
                 QTimer::singleShot(0, qApp, &QApplication::quit);
+            } else if (win->opts.benchSharp) {
+                win->benchStage = 1;
+                win->benchSharpCheck();
             }
+            if (win->thumbTimer) win->thumbTimer->start(60);
         }
-        win->setStatus(QString("%1x%2  %3%  %4ms")
+        win->setStatus(QString("%1x%2  %3%  %4ms%5")
                            .arg(win->viewW()).arg(win->viewH())
                            .arg(int(zoom * 100))
-                           .arg(timer.nsecsElapsed() / 1e6, 0, 'f', 1));
+                           .arg(timer.nsecsElapsed() / 1e6, 0, 'f', 1)
+                           .arg(missing.isEmpty()
+                                    ? QString()
+                                    : QString("  streaming %1").arg(missing.size())));
     }
     void setBlend(const QString &b) {
         if (b == "add") glBlendFunc(GL_SRC_ALPHA, GL_ONE);
@@ -802,7 +940,7 @@ protected:
         win->tab().ws.fitted = true;
         win->wsChanged();
         if (win->hasVectorish()) refreshItems();
-        else update();
+        else { update(); scheduleViewRefresh(); }
     }
     Node *pickDeep(QVector<Node> &nodes, const QTransform &parentXf, QPointF pos,
                    QTransform &outParentXf) {
@@ -1142,6 +1280,7 @@ protected:
             win->tab().ws.fitted = true;
             win->wsChanged();
             update();
+            scheduleViewRefresh();
             return;
         }
         if (stampPainting) {
@@ -1298,47 +1437,21 @@ protected:
             e->acceptProposedAction();
             return;
         }
-        QStringList docs, imgs, models;
-        for (auto &url : e->mimeData()->urls()) {
-            QString path = url.toLocalFile();
-            QString lower = path.toLower();
-            if (lower.endsWith(".ppaint")) docs.append(path);
-            else if (lower.endsWith(".obj") || lower.endsWith(".gltf") ||
-                     lower.endsWith(".glb")) models.append(path);
-            else imgs.append(path);
-        }
-        if (!models.isEmpty()) {
-            win->snapshot();
-            QPointF c = toCanvas(e->position());
-            for (auto &path : models) {
-                QString err;
-                Node n = makeModelNode(win->doc(), path, "", &err);
-                if (!err.isEmpty()) continue;
-                n.x = c.x(); n.y = c.y();
-                win->viewSym()->nodes.append(n);
-                win->selected = n.id;
-            }
-            win->refreshAll();
-        }
-        for (auto &d : docs) win->openFileTab(d);
-        if (!imgs.isEmpty()) {
-            win->snapshot();
-            Symbol *sym = win->viewSym();
-            Node *sel = win->selectedNode();
-            QString groupId = sel && sel->type == "group" ? sel->id : QString();
-            for (auto &path : imgs) {
-                QString err;
-                Node n = importImageAsLayer(win->doc(), path, false, &err,
-                                            win->viewW(), win->viewH());
-                if (!err.isEmpty()) continue;
-                sym = win->viewSym();
-                if (!groupId.isEmpty()) {
-                    if (Node *g = findNode(*sym, groupId)) g->children.append(n);
-                    else sym->nodes.append(n);
-                } else sym->nodes.append(n);
-                win->selected = n.id;
-            }
-            win->refreshAll();
+        QStringList files;
+        for (auto &url : e->mimeData()->urls())
+            if (!url.toLocalFile().isEmpty()) files.append(url.toLocalFile());
+        if (!files.isEmpty()) {
+            MainWin::DropTarget target;
+            target.kind = "canvas";
+            target.canvasPos = toCanvas(e->position());
+            Node *picked = pickNode(target.canvasPos);
+            if (picked && picked->type == "group") target.groupId = picked->id;
+            else if (Node *sel = win->selectedNode();
+                     sel && sel->type == "group")
+                target.groupId = sel->id;
+            e->acceptProposedAction();
+            win->handleFileDrop(files, mapToGlobal(e->position().toPoint()),
+                                target, e->modifiers());
         }
     }
 };
@@ -1490,6 +1603,7 @@ bool MainWin::closeTab(int index) {
     int sessionTabs = 0;
     for (auto &t : tabs) if (t.s == s) sessionTabs++;
     if (sessionTabs == 1 && !promptSaveSession(*s)) return false;
+    if (sessionTabs == 1) s->streamGen++; // cancel stale decode jobs
     syncWsFromUi();
     saveWs(tabs[index]);
     tabs.remove(index);
@@ -1535,14 +1649,16 @@ bool MainWin::eventFilter(QObject *obj, QEvent *e) {
             if (de->mimeData()->hasUrls()) { de->acceptProposedAction(); return true; }
         } else if (e->type() == QEvent::Drop) {
             auto *de = static_cast<QDropEvent *>(e);
-            QStringList imgs;
-            for (auto &url : de->mimeData()->urls()) {
-                QString path = url.toLocalFile();
-                if (path.endsWith(".ppaint")) openFileTab(path);
-                else imgs.append(path);
-            }
-            if (!imgs.isEmpty()) newKitbashTab(imgs);
+            QStringList files;
+            for (auto &url : de->mimeData()->urls())
+                if (!url.toLocalFile().isEmpty()) files.append(url.toLocalFile());
             de->acceptProposedAction();
+            DropTarget target;
+            target.kind = "tabbar";
+            target.tabIndex = tabWidget->tabBar()->tabAt(de->position().toPoint());
+            handleFileDrop(files,
+                           tabWidget->tabBar()->mapToGlobal(de->position().toPoint()),
+                           target, de->modifiers());
             return true;
         }
     }
@@ -1875,12 +1991,65 @@ void MainWin::refreshLibrary() {
                       sha256Hex(QJsonDocument(sym.toJson()).toJson(QJsonDocument::Compact));
         auto it = thumbCache.find(key);
         if (it == thumbCache.end()) {
-            double scale = qMin(44.0 / qMax(1, sym.w), 44.0 / qMax(1, sym.h));
-            QImage img = renderSymbolCpu(doc(), sym, qMin(1.0, scale));
-            QPixmap pm = QPixmap::fromImage(img);
-            if (thumbCache.size() > 64) thumbCache.clear();
-            thumbCache[key] = pm;
-            it = thumbCache.find(key);
+            QPixmap pm;
+            if (sym.id == doc().rootId && !doc().preview.isNull() && !session().dirty) {
+                // embedded preview: no tile decode for the root thumb
+                pm = QPixmap::fromImage(doc().preview.scaled(
+                    44, 44, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+                thumbCache[key] = pm;
+            } else if (!firstFrameDone) {
+                // defer symbol thumb renders past first frame (photo boot)
+                QImage img(44, 44, QImage::Format_RGBA8888);
+                img.fill(QColor(70, 70, 76));
+                pm = QPixmap::fromImage(img); // placeholder, not cached
+                if (!thumbTimer) {
+                    thumbTimer = new QTimer(this);
+                    thumbTimer->setSingleShot(true);
+                    connect(thumbTimer, &QTimer::timeout, this,
+                            [this]() { refreshLibrary(); });
+                }
+            } else {
+                // lazy thumb: cached tiles only, stream the rest, retry
+                double scale = qMin(44.0 / qMax(1, sym.w), 44.0 / qMax(1, sym.h));
+                scale = qMin(1.0, scale);
+                QVector<LazyMissing> miss;
+                LazyOptions lazy;
+                lazy.viewport = QRectF(0, 0, sym.w, sym.h);
+                lazy.missing = &miss;
+                QVector<DrawItem> titems;
+                collectItems(doc(), sym, QTransform::fromScale(scale, scale), 1.0,
+                             {}, -1, 0, titems, nullptr, scale, &lazy);
+                QImage img(qMax(1, int(sym.w * scale)), qMax(1, int(sym.h * scale)),
+                           QImage::Format_RGBA8888);
+                img.fill(Qt::transparent);
+                QPainter tp(&img);
+                tp.setRenderHint(QPainter::SmoothPixmapTransform);
+                for (auto &ti : titems) {
+                    if (ti.dataOnly) continue;
+                    QImage layer = applyClipAlpha(applyFiltersCpu(ti.img, ti.filters), ti);
+                    tp.save(); tp.setOpacity(ti.opacity);
+                    tp.setCompositionMode(blendMode(ti.blend));
+                    tp.setTransform(ti.xf); tp.drawImage(0, 0, layer); tp.restore();
+                }
+                tp.end();
+                pm = QPixmap::fromImage(img);
+                if (miss.isEmpty()) {
+                    if (thumbCache.size() > 64) thumbCache.clear();
+                    thumbCache[key] = pm;
+                } else {
+                    scheduleStream(miss);
+                    if (!thumbTimer) {
+                        thumbTimer = new QTimer(this);
+                        thumbTimer->setSingleShot(true);
+                        connect(thumbTimer, &QTimer::timeout, this,
+                                [this]() { refreshLibrary(); });
+                    }
+                    if (!thumbTimer->isActive()) thumbTimer->start(400);
+                }
+            }
+            item->setIcon(QIcon(pm));
+            if (sym.id == keep) libraryList->setCurrentItem(item);
+            continue;
         }
         item->setIcon(QIcon(it.value()));
         if (sym.id == keep) libraryList->setCurrentItem(item);
@@ -3038,6 +3207,468 @@ void MainWin::playToggle() {
     playTimer->start(qMax(16, int(1000.0 / fps)));
     refreshInstanceProps();
 }
+
+
+// ---- drop popup: ask what to do with dragged files ----
+class DropPopup : public QFrame {
+public:
+    QString chosen;
+    QCheckBox *rememberBox = nullptr;
+    std::function<void()> onDone;
+    bool done = false;
+    explicit DropPopup(QWidget *parent) : QFrame(parent) {
+        // in-window overlay (not a top-level popup): grabs/screenshots see it,
+        // outside click dismisses via event filter below
+        setAttribute(Qt::WA_DeleteOnClose);
+        setAutoFillBackground(true);
+        setFrameStyle(QFrame::StyledPanel | QFrame::Raised);
+        qApp->installEventFilter(this);
+    }
+    bool eventFilter(QObject *, QEvent *e) override {
+        if (e->type() == QEvent::MouseButtonPress && isVisible()) {
+            auto *me = static_cast<QMouseEvent *>(e);
+            if (!rect().contains(mapFromGlobal(me->globalPosition().toPoint())))
+                finish({});
+        }
+        return false;
+    }
+    void finish(const QString &action) {
+        if (done) return;
+        done = true;
+        chosen = action;
+        hide();
+        if (onDone) onDone();
+        close();
+    }
+protected:
+    void keyPressEvent(QKeyEvent *e) override {
+        if (e->key() == Qt::Key_Escape) finish({});
+        else QFrame::keyPressEvent(e);
+    }
+};
+
+void MainWin::handleFileDrop(const QStringList &filesIn, const QPoint &globalPos,
+                             DropTarget target, Qt::KeyboardModifiers mods) {
+    if (filesIn.isEmpty() || tabs.isEmpty()) return;
+    if (target.tabIndex >= 0 && target.tabIndex < tabs.size() &&
+        target.tabIndex != cur)
+        switchTab(target.tabIndex);
+    if (target.canvasPos.isNull())
+        target.canvasPos = QPointF(viewW() / 2, viewH() / 2);
+    // group by category, popup per group in order
+    struct Group { QString category; QStringList files; };
+    auto queue = std::make_shared<QVector<Group>>();
+    for (auto &f : filesIn) {
+        QString c = dropCategory(f);
+        bool found = false;
+        for (auto &g : *queue)
+            if (g.category == c) { g.files.append(f); found = true; }
+        if (!found) queue->append({c, {f}});
+    }
+    auto processNext = std::make_shared<std::function<void()>>();
+    *processNext = [this, queue, globalPos, target, mods, processNext]() {
+        if (queue->isEmpty()) return;
+        Group g = queue->takeFirst();
+        auto next = [processNext]() { (*processNext)(); };
+        if (g.category == "unknown") {
+            setStatus("unsupported drop: " +
+                      QFileInfo(g.files.first()).fileName() +
+                      (g.files.size() > 1
+                           ? QString(" (+%1)").arg(g.files.size() - 1) : ""));
+            next();
+            return;
+        }
+        Node *sel = selectedNode();
+        DropContext ctx;
+        ctx.hasSelectedRaster = sel && sel->type == "raster";
+        ctx.hasSelectedText = sel && sel->type == "text";
+        ctx.hasSelectedNode = sel != nullptr;
+        QStringList actions = dropActions(g.category, ctx);
+        auto apply = [this, g, target, next](const QString &action) {
+            if (!action.isEmpty()) applyDropAction(g.category, action, g.files, target);
+            next();
+        };
+        // modifier bypass: Ctrl = here/default, Shift = new tab
+        if (mods & Qt::ControlModifier) { apply(actions.value(0)); return; }
+        if (mods & Qt::ShiftModifier) {
+            apply(actions.contains("new-tab") ? "new-tab" : actions.value(0));
+            return;
+        }
+        QString remembered = QSettings().value("drop/" + g.category).toString();
+        if (!remembered.isEmpty() && actions.contains(remembered)) {
+            apply(remembered);
+            return;
+        }
+        auto *pop = new DropPopup(this);
+        auto *lay = new QVBoxLayout(pop);
+        lay->setContentsMargins(8, 8, 8, 8);
+        lay->setSpacing(4);
+        QString title = g.files.size() == 1
+            ? QFileInfo(g.files.first()).fileName()
+            : QString("%1 %2 files").arg(g.files.size()).arg(g.category);
+        auto *head = new QLabel(title, pop);
+        head->setStyleSheet("font-weight:bold");
+        lay->addWidget(head);
+        for (auto &a : actions) {
+            auto *btn = new QPushButton(dropActionLabel(a), pop);
+            btn->setStyleSheet("text-align:left;padding:4px 10px");
+            connect(btn, &QPushButton::clicked, pop, [pop, a]() { pop->finish(a); });
+            lay->addWidget(btn);
+        }
+        auto *cancel = new QPushButton("Cancel", pop);
+        cancel->setStyleSheet("text-align:left;padding:4px 10px");
+        connect(cancel, &QPushButton::clicked, pop, [pop]() { pop->finish({}); });
+        lay->addWidget(cancel);
+        pop->rememberBox = new QCheckBox("Remember for " + g.category, pop);
+        lay->addWidget(pop->rememberBox);
+        auto *foot = new QLabel("Ctrl: here · Shift: new tab · Esc: cancel", pop);
+        foot->setStyleSheet("color:#888;font-size:11px");
+        lay->addWidget(foot);
+        pop->onDone = [this, pop, g, apply]() {
+            if (!pop->chosen.isEmpty() && pop->rememberBox->isChecked())
+                QSettings().setValue("drop/" + g.category, pop->chosen);
+            apply(pop->chosen);
+        };
+        pop->adjustSize();
+        QPoint pos = mapFromGlobal(globalPos);
+        pos.setX(qBound(0, pos.x(), qMax(0, width() - pop->width())));
+        pos.setY(qBound(0, pos.y(), qMax(0, height() - pop->height())));
+        pop->move(pos);
+        pop->show();
+        pop->raise();
+        pop->setFocus();
+    };
+    (*processNext)();
+}
+
+void MainWin::applyDropAction(const QString &category, const QString &action,
+                              const QStringList &files, const DropTarget &target) {
+    Symbol *sym = viewSym();
+    auto appendNode = [&](const Node &n) {
+        Symbol *s = viewSym();
+        if (!target.groupId.isEmpty()) {
+            if (Node *grp = findNode(*s, target.groupId);
+                grp && grp->type == "group") {
+                grp->children.append(n);
+                return;
+            }
+        }
+        s->nodes.append(n);
+    };
+    if (action == "kitbash" || action == "kitbash-linked") {
+        snapshot();
+        bool linked = action == "kitbash-linked";
+        int i = 0;
+        for (auto &path : files) {
+            QString err;
+            Node n = importImageAsLayer(doc(), path, linked, &err, viewW(), viewH());
+            if (!err.isEmpty()) { setStatus(err); continue; }
+            n.x = target.canvasPos.x() - n.contentW * n.scaleX / 2 + i * 24;
+            n.y = target.canvasPos.y() - n.contentH * n.scaleY / 2 + i * 24;
+            appendNode(n);
+            selected = n.id;
+            i++;
+        }
+        wsChanged(); refreshAll();
+        setStatus(QString("kitbashed %1").arg(i));
+        return;
+    }
+    if (action == "new-tab") {
+        if (category == "model") {
+            auto s = std::make_shared<Session>();
+            s->doc = makeDocument("model", 960, 720);
+            for (auto &path : files) {
+                QString err;
+                Node n = makeModelNode(s->doc, path, "", &err);
+                if (err.isEmpty()) {
+                    n.x = (960 - n.modelW) / 2; n.y = (720 - n.modelH) / 2;
+                    s->doc.root()->nodes.append(n);
+                }
+            }
+            s->dirty = true;
+            addTab(s, s->doc.rootId, true);
+        } else if (category == "svg") {
+            auto s = std::make_shared<Session>();
+            s->doc = makeDocument("svg", 960, 720);
+            for (auto &path : files) {
+                QString err;
+                importSvg(s->doc, *s->doc.root(), path, &err);
+            }
+            s->dirty = true;
+            addTab(s, s->doc.rootId, true);
+        } else {
+            newKitbashTab(files);
+        }
+        return;
+    }
+    if (action == "replace") {
+        Node *n = selectedNode();
+        if (!n || n->type != "raster") return;
+        snapshot();
+        n = selectedNode();
+        QString err;
+        if (relinkLayer(doc(), *n, files.first(), &err, true)) {
+            wsChanged(); refreshAll();
+            setStatus("replaced source: " + QFileInfo(files.first()).fileName());
+        } else { session().undoStack.removeLast(); setStatus(err); }
+        return;
+    }
+    if (action == "mask") {
+        Node *n = selectedNode();
+        if (!n) return;
+        snapshot();
+        n = selectedNode();
+        QString err;
+        if (setMaskFromFile(doc(), *n, files.first(), &err)) {
+            wsChanged(); refreshAll();
+            setStatus("mask set from " + QFileInfo(files.first()).fileName());
+        } else { session().undoStack.removeLast(); setStatus(err); }
+        return;
+    }
+    if (action == "symbol") {
+        snapshot();
+        QStringList ids;
+        for (auto &path : files) {
+            QString err;
+            Node n = importImageAsLayer(doc(), path, false, &err, viewW(), viewH());
+            if (!err.isEmpty()) continue;
+            appendNode(n);
+            ids.append(n.id);
+        }
+        if (ids.isEmpty()) { session().undoStack.removeLast(); return; }
+        QString err, symId, instId;
+        QString base = QFileInfo(files.first()).completeBaseName();
+        if (convertToSymbol(doc(), *viewSym(), ids, base, &err, &symId, &instId)) {
+            if (Node *inst = findNode(*viewSym(), instId)) {
+                const Symbol *s = doc().symbol(symId);
+                inst->x = target.canvasPos.x() - (s ? s->w : 0) / 2;
+                inst->y = target.canvasPos.y() - (s ? s->h : 0) / 2;
+                selected = instId;
+            }
+            wsChanged(); refreshAll();
+            setStatus("symbol: " + base);
+        } else {
+            session().undoStack.removeLast();
+            setStatus(err);
+            refreshAll();
+        }
+        return;
+    }
+    if (action == "open-tab") {
+        for (auto &f : files) openFileTab(f);
+        return;
+    }
+    if (action == "import-symbols") {
+        snapshot();
+        int total = 0;
+        for (auto &f : files) {
+            Document other;
+            QString err;
+            if (loadDocument(f, other, &err))
+                total += importSymbolsFrom(doc(), other, &err);
+            else setStatus(err);
+        }
+        wsChanged(); refreshAll();
+        setStatus(QString("imported %1 symbols").arg(total));
+        return;
+    }
+    if (action == "svg-shapes") {
+        snapshot();
+        QSet<QString> before;
+        for (auto &n : sym->nodes) before.insert(n.id);
+        QStringList skipped;
+        for (auto &f : files) {
+            QString err;
+            QJsonObject report;
+            if (!importSvg(doc(), *viewSym(), f, &err, &report)) setStatus(err);
+            for (auto v : report["skipped"].toArray()) skipped.append(v.toString());
+        }
+        // shift new nodes to drop point (import lands at origin)
+        for (auto &n : viewSym()->nodes)
+            if (!before.contains(n.id)) {
+                n.x += target.canvasPos.x();
+                n.y += target.canvasPos.y();
+                selected = n.id;
+            }
+        wsChanged(); refreshAll();
+        setStatus(skipped.isEmpty() ? "svg shapes imported"
+                                    : "svg imported, skipped: " + skipped.join(", "));
+        return;
+    }
+    if (action == "link-font") {
+        Node *n = selectedNode();
+        if (!n || n->type != "text") return;
+        snapshot();
+        n = selectedNode();
+        QString err;
+        if (linkFontFile(doc(), *n, files.first(), &err)) {
+            wsChanged(); refreshAll();
+            setStatus("font linked: " + QFileInfo(files.first()).fileName());
+        } else { session().undoStack.removeLast(); setStatus(err); }
+        return;
+    }
+    if (action == "shared-font") {
+        int ok = 0;
+        for (auto &f : files) {
+            QString err;
+            if (copyFontToShared(f, &err)) ok++;
+            else setStatus(err);
+        }
+        setStatus(QString("added %1 font(s) to %2").arg(ok).arg(sharedFontDir()));
+        return;
+    }
+    if (action == "model-here") {
+        snapshot();
+        int i = 0;
+        for (auto &path : files) {
+            QString err;
+            Node n = makeModelNode(doc(), path, "", &err);
+            if (!err.isEmpty()) { setStatus(err); continue; }
+            n.x = target.canvasPos.x() - n.modelW / 2 + i * 24;
+            n.y = target.canvasPos.y() - n.modelH / 2 + i * 24;
+            appendNode(n);
+            selected = n.id;
+            i++;
+        }
+        wsChanged(); refreshAll();
+        return;
+    }
+    if (action == "load-palette") {
+        QStringList colors;
+        for (auto &f : files) {
+            QString err;
+            colors += parsePaletteFile(f, &err);
+            if (!err.isEmpty() && colors.isEmpty()) setStatus(err);
+        }
+        if (!colors.isEmpty()) {
+            savePalette(colors);
+            setStatus(QString("palette: %1 colours").arg(colors.size()));
+        }
+        return;
+    }
+}
+
+void MainWin::scheduleStream(const QVector<LazyMissing> &missingIn) {
+    auto sess = tab().s;
+    // centre-out, top layers first
+    QVector<LazyMissing> jobs = missingIn;
+    QPointF centre = canvas ? canvas->viewportCanvas().center() : QPointF();
+    std::sort(jobs.begin(), jobs.end(), [&](const LazyMissing &a, const LazyMissing &b) {
+        double da = QLineF(a.center, centre).length();
+        double db = QLineF(b.center, centre).length();
+        return da < db;
+    });
+    static bool poolInit = false;
+    if (!poolInit) {
+        poolInit = true;
+        QThreadPool::globalInstance()->setMaxThreadCount(3); // heat cap
+    }
+    if (!streamRefreshTimer) {
+        streamRefreshTimer = new QTimer(this);
+        streamRefreshTimer->setSingleShot(true);
+        streamRefreshTimer->setInterval(30);
+        connect(streamRefreshTimer, &QTimer::timeout, this, [this]() {
+            if (canvas) canvas->refreshItems();
+        });
+    }
+    int gen = sess->streamGen.load();
+    QPointer<MainWin> self(this);
+    for (auto &m : jobs) {
+        QString key = !m.tileHash.isEmpty() ? "t:" + m.tileHash : "s:" + m.sourceKey;
+        if (sess->streamInFlight.contains(key)) continue;
+        sess->streamInFlight.insert(key);
+        if (!m.tileHash.isEmpty()) {
+            TileStore snapshot = sess->doc.tiles; // filePath+offsets; decode is const
+            snapshot.cache.clear(); snapshot.cacheOrder.clear();
+            QString hash = m.tileHash;
+            QThreadPool::globalInstance()->start(QRunnable::create(
+                [self, sess, gen, hash, key, snapshot]() mutable {
+                    if (sess->streamGen.load() != gen) return; // stale: tab closed/panned far
+                    QImage img = snapshot.decode(hash);
+                    if (!self) return;
+                    QMetaObject::invokeMethod(self, [self, sess, hash, key, img]() {
+                        sess->streamInFlight.remove(key);
+                        if (!img.isNull()) sess->doc.tiles.insert(hash, img);
+                        if (self && !self->tabs.isEmpty() && self->tab().s == sess &&
+                            self->streamRefreshTimer &&
+                            !self->streamRefreshTimer->isActive())
+                            self->streamRefreshTimer->start();
+                    }, Qt::QueuedConnection);
+                }));
+        } else {
+            // source: find node for blob/path, decode off-thread
+            Node found;
+            bool have = false;
+            std::function<void(const QVector<Node> &)> walk =
+                [&](const QVector<Node> &ns) {
+                    for (auto &n : ns) {
+                        if (n.type == "raster" && sourceCacheKey(n) == m.sourceKey) {
+                            found = n; have = true;
+                        }
+                        walk(n.children);
+                    }
+                };
+            for (auto &sym : sess->doc.symbols) walk(sym.nodes);
+            if (!have) { sess->streamInFlight.remove(key); continue; }
+            BlobStore blobs = sess->doc.blobs;
+            blobs.cache.clear();
+            QString skey = m.sourceKey;
+            QThreadPool::globalInstance()->start(QRunnable::create(
+                [self, sess, gen, found, key, skey, blobs]() mutable {
+                    if (sess->streamGen.load() != gen) return;
+                    QImage img = !found.sourceBlob.isEmpty()
+                        ? decodeSourceBytes(blobs.get(found.sourceBlob))
+                        : decodeSourceFile(found.sourcePath);
+                    if (!self) return;
+                    QMetaObject::invokeMethod(self, [self, sess, key, skey, img]() {
+                        sess->streamInFlight.remove(key);
+                        if (!img.isNull()) {
+                            if (sess->doc.sourceCache.size() > 64)
+                                sess->doc.sourceCache.clear();
+                            sess->doc.sourceCache[skey] = img;
+                        }
+                        if (self && !self->tabs.isEmpty() && self->tab().s == sess &&
+                            self->streamRefreshTimer &&
+                            !self->streamRefreshTimer->isActive())
+                            self->streamRefreshTimer->start();
+                    }, Qt::QueuedConnection);
+                }));
+        }
+    }
+}
+void MainWin::benchSharpCheck() {
+    if (!opts.benchSharp || benchStage == 0 || !canvas) return;
+    if (!canvas->missing.isEmpty() || canvas->uploadDeferred) return;
+    qint64 now = QDateTime::currentMSecsSinceEpoch() - opts.startMs;
+    auto rssKb = []() {
+        QFile f("/proc/self/status");
+        if (f.open(QIODevice::ReadOnly))
+            for (auto &line : QString::fromUtf8(f.readAll()).split('\n'))
+                if (line.startsWith("VmRSS:"))
+                    return line.split(QRegularExpression("\\s+")).value(1).toLongLong();
+        return qint64(0);
+    };
+    if (benchStage == 1) {
+        printf("{\"first_frame_ms\":%lld,\"sharp_ms\":%lld,\"rss_kb\":%lld,"
+               "\"tile_cache\":%d}\n",
+               (long long)benchFirstFrameMs, (long long)now, (long long)rssKb(),
+               int(doc().tiles.cache.size()));
+        fflush(stdout);
+        benchStage = 2;
+        benchPanStartMs = QDateTime::currentMSecsSinceEpoch();
+        canvas->pan -= QPointF(canvas->width() / 2, canvas->height() / 2);
+        canvas->refreshItems();
+        if (canvas->missing.isEmpty()) benchSharpCheck();
+    } else if (benchStage == 2) {
+        printf("{\"pan_sharp_ms\":%lld,\"rss_kb\":%lld,\"tile_cache\":%d}\n",
+               (long long)(QDateTime::currentMSecsSinceEpoch() - benchPanStartMs),
+               (long long)rssKb(), int(doc().tiles.cache.size()));
+        fflush(stdout);
+        benchStage = 3;
+        QTimer::singleShot(0, qApp, &QApplication::quit);
+    }
+}
+
 void MainWin::refreshAll() {
     refreshLayers();
     refreshFilters();
@@ -3335,6 +3966,14 @@ int runGui(const GuiOptions &opts) {
     win.layerList->onColorDrop = [&win](const QColor &c, int row) {
         win.dropColorOnLayers(c, row);
     };
+    win.layerList->onFileDrop = [&win](const QStringList &files, const QPoint &pos,
+                                       int row, Qt::KeyboardModifiers mods) {
+        MainWin::DropTarget target;
+        target.kind = "layers";
+        if (row >= 0 && row < win.rows.size() && win.rows[row].type == "group")
+            target.groupId = win.rows[row].id;
+        win.handleFileDrop(files, pos, target, mods);
+    };
     win.layerList->setContextMenuPolicy(Qt::CustomContextMenu);
     sv->addWidget(win.layerList, 1);
     auto *layerBtns = new QHBoxLayout();
@@ -3434,6 +4073,12 @@ int runGui(const GuiOptions &opts) {
                      [&win]() { win.refreshLibrary(); });
     sv->addWidget(win.librarySearch);
     win.libraryList = new LibraryList(side);
+    win.libraryList->onFileDrop = [&win](const QStringList &files, const QPoint &pos,
+                                         Qt::KeyboardModifiers mods) {
+        MainWin::DropTarget target;
+        target.kind = "library";
+        win.handleFileDrop(files, pos, target, mods);
+    };
     win.libraryList->setMaximumHeight(150);
     win.libraryList->setToolTip("Double-click: symbol tab. Drag to canvas: place instance");
     sv->addWidget(win.libraryList);
@@ -4005,6 +4650,13 @@ int runGui(const GuiOptions &opts) {
     addMenu->addAction("Solid fill", &win, [&win]() { win.addFillLayer(win.color); });
     auto *viewMenu = win.menuBar()->addMenu("View");
     viewMenu->addAction("Fit", &win, [&win]() { win.canvas->fit(); });
+    viewMenu->addAction("Reset drop choices", &win, [&win]() {
+        QSettings st;
+        st.beginGroup("drop");
+        st.remove("");
+        st.endGroup();
+        win.setStatus("drop choices reset");
+    });
     viewMenu->addAction("Next Tab", QKeySequence("Ctrl+Tab"), &win, [&win]() {
         if (!win.tabs.isEmpty()) win.switchTab((win.cur + 1) % win.tabs.size());
     });
@@ -4091,10 +4743,25 @@ int runGui(const GuiOptions &opts) {
                           .arg(dry["layers"].toArray().size()));
     }
     win.show();
-    QTimer::singleShot(0, &win, [&win]() {
-        if (!win.tab().ws.fitted) win.canvas->fit();
+    QTimer::singleShot(0, &win, [&win, opts]() {
+        if (opts.benchSharp) { // 100% viewport: pan must stream new tiles
+            win.canvas->zoom = 1.0;
+            win.canvas->pan = {0, 0};
+            win.tab().ws.fitted = true;
+            win.canvas->refreshItems();
+        } else if (!win.tab().ws.fitted) win.canvas->fit();
         else win.canvas->update();
     });
+    if (!opts.screenshotDrop.isEmpty()) {
+        QTimer::singleShot(500, &win, [&win, opts]() {
+            MainWin::DropTarget target;
+            target.kind = "canvas";
+            target.canvasPos = QPointF(win.viewW() / 2, win.viewH() / 2);
+            QPoint pos = win.canvas->mapToGlobal(
+                QPoint(win.canvas->width() / 3, win.canvas->height() / 3));
+            win.handleFileDrop({opts.screenshotDrop}, pos, target, Qt::NoModifier);
+        });
+    }
     if (!opts.screenshot.isEmpty()) {
         QTimer::singleShot(900, &win, [&win, opts]() {
             QImage shot = win.grab().toImage();

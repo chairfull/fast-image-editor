@@ -219,7 +219,8 @@ int main(int argc, char **argv) {
                            "set-perspective", "fonts", "import-svg", "export-svg",
                            "add-model", "set-model", "models", "export-model-frames",
                            "add-primitive", "set-primitive", "add-fill", "set-fill", "set-camera",
-                           "set-alpha", "paint-mask", "mask-op", "palette",
+                           "set-alpha", "paint-mask", "mask-op", "palette", "drop-plan",
+                           "import-symbols", "lazy-check",
                            "help", "--help"};
     bool isCli = cliCmds.contains(cmd);
     if (isCli && qEnvironmentVariableIsEmpty("DISPLAY"))
@@ -241,9 +242,12 @@ int main(int argc, char **argv) {
         if (a.has("kitbash") && !a.get("kitbash").isEmpty()) opts.files.prepend(a.get("kitbash"));
         opts.screenshot = a.get("screenshot");
         opts.openSymbol = a.get("symbol");
-        opts.benchBoot = a.has("bench-boot");
+        opts.benchBoot = a.has("bench-boot") || a.has("bench-sharp");
+        opts.benchSharp = a.has("bench-sharp");
+        opts.screenshotDrop = a.get("screenshot-drop");
         opts.crunchReport = a.has("crunch-report");
         if (opts.benchBoot && !a.get("bench-boot").isEmpty()) opts.files.prepend(a.get("bench-boot"));
+        if (opts.benchSharp && !a.get("bench-sharp").isEmpty()) opts.files.prepend(a.get("bench-sharp"));
         if (a.has("add-layer")) {
             opts.addLayerDoc = a.get("add-layer");
             if (!a.pos.isEmpty()) opts.addLayerImg = a.pos[0];
@@ -273,6 +277,9 @@ int main(int argc, char **argv) {
                " move DOC --layer L [--group GROUP|--top] --index N | delete DOC --layer L\n"
                " set-storage DOC [--layer L] --mode lossless|photo95|photo90|quant565|quant555|quant444|chroma2|inherit\n"
                " workspace DOC [--symbol S] [--set zoom=2,tool=brush,markers=1] (per-tab, outside .ppaint)\n"
+               " drop-plan FILE... [--selected-raster] [--selected-text] (drop popup dispatch)\n"
+               " import-symbols DOC OTHER.ppaint | palette DOC --load pal.gpl|pal.json\n"
+               " lazy-check DOC [--viewport x,y,w,h] [--tile-cap N] (stream vs eager exact)\n"
                " crunch DOC [--lossy photo90|photo95|jxl|quant565|quant555|quant444|chroma2] [--use-size] [--dry-run]\n"
                " set-source DOC [--layer L] --mode embed|linked (no layer = import default)\n"
                " paint DOC --layer L --x --y [--radius R] [--color #rrggbb] [--erase]\n"
@@ -327,6 +334,15 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (a.pos.isEmpty()) return fail(cmd + " needs a .ppaint path");
+    if (cmd == "drop-plan") {
+        if (a.pos.isEmpty()) return fail("drop-plan FILE...");
+        DropContext ctx;
+        ctx.hasSelectedRaster = a.has("selected-raster");
+        ctx.hasSelectedText = a.has("selected-text");
+        ctx.hasSelectedNode = ctx.hasSelectedRaster || ctx.hasSelectedText;
+        printJson(dropPlanJson(a.pos, ctx));
+        return 0;
+    }
     QString path = a.pos[0];
 
     if (cmd == "inspect") {
@@ -1304,7 +1320,12 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (cmd == "palette") {
-        if (a.has("set")) {
+        if (a.has("load")) {
+            QStringList colors = parsePaletteFile(a.get("load"), &err);
+            if (colors.isEmpty()) return fail(err);
+            doc.palette = colors;
+            if (!saveOrFail(doc, path)) return 1;
+        } else if (a.has("set")) {
             doc.palette = a.get("set").split(',', Qt::SkipEmptyParts);
             if (!saveOrFail(doc, path)) return 1;
         } else if (a.has("clear")) {
@@ -1312,6 +1333,101 @@ int main(int argc, char **argv) {
             if (!saveOrFail(doc, path)) return 1;
         }
         printJson({{"palette", QJsonArray::fromStringList(doc.palette)}});
+        return 0;
+    }
+    if (cmd == "import-symbols") {
+        if (a.pos.size() < 2) return fail("import-symbols DOC OTHER.ppaint");
+        Document other;
+        if (!loadOrFail(a.pos[1], other)) return 1;
+        int n = importSymbolsFrom(doc, other, &err);
+        if (n == 0) return fail(err);
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"imported_symbols", n},
+                   {"symbols", int(doc.symbols.size())}});
+        return 0;
+    }
+    if (cmd == "lazy-check") {
+        // viewport tile selection + stream-to-sharp exactness, headless:
+        // collect lazy (nothing decoded yet beyond caches), decode missing,
+        // re-collect, compare rendered pixels vs eager render
+        if (a.has("tile-cap")) doc.tiles.cacheCap = a.get("tile-cap").toInt();
+        QRectF vp(0, 0, root->w, root->h);
+        if (a.has("viewport")) {
+            auto parts = a.get("viewport").split(',');
+            if (parts.size() == 4)
+                vp = QRectF(parts[0].toDouble(), parts[1].toDouble(),
+                            parts[2].toDouble(), parts[3].toDouble());
+        }
+        QVector<LazyMissing> missing;
+        LazyOptions lazy;
+        lazy.viewport = vp;
+        lazy.missing = &missing;
+        QVector<DrawItem> items;
+        collectItems(doc, *root, QTransform(), 1.0, {}, -1, 0, items, nullptr, 1.0, &lazy);
+        int firstMissing = missing.size();
+        int firstItems = items.size();
+        QSet<QString> seen;
+        for (auto &m : missing) {
+            if (!m.tileHash.isEmpty() && !seen.contains(m.tileHash)) {
+                seen.insert(m.tileHash);
+                doc.tiles.insert(m.tileHash, doc.tiles.decode(m.tileHash));
+            }
+            if (!m.sourceKey.isEmpty() && !doc.sourceCache.contains(m.sourceKey)) {
+                // find node to decode its source eagerly for the check
+                std::function<void(QVector<Node> &)> walk = [&](QVector<Node> &ns) {
+                    for (auto &n : ns) {
+                        if (n.type == "raster" && sourceCacheKey(n) == m.sourceKey &&
+                            !doc.sourceCache.contains(m.sourceKey)) {
+                            QImage img = !n.sourceBlob.isEmpty()
+                                ? decodeSourceBytes(doc.blobs.get(n.sourceBlob))
+                                : decodeSourceFile(n.sourcePath);
+                            if (!img.isNull()) doc.sourceCache[m.sourceKey] = img;
+                        }
+                        walk(n.children);
+                    }
+                };
+                walk(root->nodes);
+            }
+        }
+        // stream until sharp (delta/mask tiles surface on second pass)
+        for (int pass = 0; pass < 4; pass++) {
+            missing.clear(); items.clear();
+            collectItems(doc, *root, QTransform(), 1.0, {}, -1, 0, items, nullptr, 1.0, &lazy);
+            if (missing.isEmpty()) break;
+            for (auto &m : missing)
+                if (!m.tileHash.isEmpty())
+                    doc.tiles.insert(m.tileHash, doc.tiles.decode(m.tileHash));
+        }
+        QImage lazyImg(root->w, root->h, QImage::Format_RGBA8888);
+        lazyImg.fill(Qt::transparent);
+        {
+            QPainter p(&lazyImg);
+            for (auto &it : items) {
+                if (it.dataOnly) continue;
+                QImage layer = applyClipAlpha(applyFiltersCpu(it.img, it.filters), it);
+                p.save(); p.setOpacity(it.opacity);
+                p.setCompositionMode(blendMode(it.blend));
+                p.setTransform(it.xf); p.drawImage(0, 0, layer); p.restore();
+            }
+        }
+        QImage eager = renderSymbolCpu(doc, *root);
+        // compare only inside viewport (lazy legitimately skips outside)
+        QRect vr = vp.toRect().intersected(eager.rect());
+        long diff = 0;
+        for (int y = vr.top(); y <= vr.bottom(); y++) {
+            const uchar *a1 = lazyImg.constScanLine(y);
+            const uchar *b1 = eager.constScanLine(y);
+            for (int x = vr.left(); x <= vr.right(); x++)
+                if (memcmp(a1 + x * 4, b1 + x * 4, 4) != 0) diff++;
+        }
+        printJson({{"viewport", QJsonArray{vp.x(), vp.y(), vp.width(), vp.height()}},
+                   {"first_items", firstItems},
+                   {"first_missing", firstMissing},
+                   {"sharp_items", int(items.size())},
+                   {"still_missing", int(missing.size())},
+                   {"diff_pixels_in_viewport", double(diff)},
+                   {"tile_cache", int(doc.tiles.cache.size())},
+                   {"tile_cache_cap", doc.tiles.cacheCap}});
         return 0;
     }
     if (cmd == "set-perspective") {

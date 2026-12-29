@@ -118,3 +118,26 @@ Software rasterizer; no GPU model path yet.
   disc group + in-doc palette): 5,519 bytes. Manifest only, no tiles.
 - bench-edit demo: brush stamp 1.67 ms, full save 29 ms, CPU render
   81 ms (960x600, room+sphere+clipped fill).
+
+## Slice 9: lazy tiles / photo boot (Dec 29)
+
+Method: same VM (shared, throttled, Mesa llvmpipe Xvfb). Bench doc
+regenerated for this slice: 1920x1080, 12 PNG layers (gradient + gaussian
+noise sigma9, seed 1234, alpha 255 bottom / 150 above) imported embedded,
+49 MiB `.ppaint`. Before = main e3285d2 `--bench-boot`, median of 3
+(2109/3165/5341 ms, noisy VM). After = median of 5 (boot) / 3 (sharp),
+fresh QSettings. `--bench-sharp` opens at 100% zoom, waits for the
+viewport to be fully decoded+uploaded, then pans half a viewport.
+
+| metric | before | after |
+|---|---|---|
+| first frame (fit) | 3165 ms | **465 ms** |
+| sharp viewport @100% | = first frame (all 12 layers upfront) | 1586 ms |
+| pan half-viewport to sharp | n/a (already decoded) | 608 ms |
+| RSS at sharp / after pan | not measured | 363 / 407 MiB |
+| decoded tile cache | unbounded | 360 / 420 of 640 cap |
+
+First frame is the embedded preview + whatever tiles already landed;
+tiles stream centre-out on 3 decode threads, 10 ms/frame upload budget.
+Filtered/perspective/flattened-group nodes still compose eagerly.
+Real R9 numbers still owed (`tools/bench.sh` on the user's machine).

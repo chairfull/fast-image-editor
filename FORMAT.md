@@ -163,3 +163,16 @@ persist in QSettings keyed by file path + symbol id (`workspace` CLI
 get/set). Open tabs restore on launch. Workspace changes never dirty or
 rewrite the `.ppaint`; unsaved docs keep workspace in-tab only.
 - Stamps: JSON placements (symbol, cell, x/y, flip, rotation, variant).
+
+## Lazy loading (runtime only, no format change)
+
+The embedded preview is the first-frame underlay while tiles stream.
+Plain raster nodes render per-256px-tile for the visible viewport only;
+decoded tiles (cap 640), composed delta/mask/source tiles (cap 640) and
+GL textures (cap 768) are LRU-evicted, tmp/unwritten tiles pinned.
+Source-preserved layers decode once async, then tile from cache.
+Export/save/paint always load full-res exact. Filtered, perspective and
+flattened group/instance/stamp nodes compose eagerly. Drop-popup
+remembered choices live in QSettings (`drop/<category>`), never in the
+file. `import-symbols` copies referenced tiles/blobs (content-addressed)
+and remaps symbol/node ids.

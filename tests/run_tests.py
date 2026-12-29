@@ -1086,4 +1086,76 @@ check("model cabinet preset", out["camera"]["preset"] == "cabinet")
 
 
 
+# ---- slice 9: drop popup dispatch + lazy tiles ----
+plan = jrun("drop-plan", "a.png", "b.jpg", "c.ppaint", "d.svg", "e.ttf",
+            "f.glb", "g.gpl", "h.xyz", "--selected-raster")
+groups = {g["category"]: g for g in plan["groups"]}
+check("drop-plan categories", set(groups) == {"image", "ppaint", "svg", "font",
+                                              "model", "palette", "unknown"})
+check("drop-plan multi count", groups["image"]["count"] == 2)
+acts = [a["action"] for a in groups["image"]["actions"]]
+check("drop-plan image actions", acts == ["kitbash", "kitbash-linked", "new-tab",
+                                          "replace", "mask", "symbol"])
+check("drop-plan ppaint actions",
+      [a["action"] for a in groups["ppaint"]["actions"]] ==
+      ["open-tab", "import-symbols"])
+check("drop-plan unknown no actions", groups["unknown"]["actions"] == [])
+plan2 = jrun("drop-plan", "x.png", "y.ttf", "--selected-text")
+g2 = {g["category"]: g for g in plan2["groups"]}
+check("drop-plan no raster no replace",
+      "replace" not in [a["action"] for a in g2["image"]["actions"]])
+check("drop-plan font link with text selected",
+      [a["action"] for a in g2["font"]["actions"]] == ["link-font", "shared-font"])
+# palette files
+with open(f"{ROOT}/pal.gpl", "w") as f:
+    f.write("GIMP Palette\nName: test\n255 0 0 red\n0 255 0 green\n0 0 255 blue\n")
+out = jrun("palette", doc, "--load", f"{ROOT}/pal.gpl")
+check("palette gpl load", len(out["palette"]) == 3)
+with open(f"{ROOT}/pal.json", "w") as f:
+    json.dump({"colors": ["#112233", "#445566"]}, f)
+out = jrun("palette", doc, "--load", f"{ROOT}/pal.json")
+check("palette json load", len(out["palette"]) == 2)
+with open(f"{ROOT}/pal.ase", "wb") as f:
+    f.write(b"ASEF")
+r = run("palette", doc, "--load", f"{ROOT}/pal.ase", expect=1)
+check("palette ase refused", "not supported" in r.stderr)
+# import symbols from another doc
+src_doc = f"{ROOT}/symsrc.ppaint"
+jrun("create", src_doc, "--size", "200x200")
+jrun("import", src_doc, red, "--name", "thing")
+jrun("convert-to-symbol", src_doc, "--layers", "thing", "--name", "widget")
+dst_doc = f"{ROOT}/symdst.ppaint"
+jrun("create", dst_doc, "--size", "200x200")
+out = jrun("import-symbols", dst_doc, src_doc)
+check("import-symbols count", out["imported_symbols"] >= 2)
+jrun("add-instance", dst_doc, "--symbol", "widget", "--x", "0", "--y", "0")
+jrun("export", dst_doc, f"{ROOT}/symdst.png")
+px = Image.open(f"{ROOT}/symdst.png").convert("RGBA").getpixel((100, 100))
+check("imported symbol renders", px[0] > 150 and px[1] < 80)
+# lazy tiles: viewport selection, stream-to-sharp exact vs eager
+lz = f"{ROOT}/lazy.ppaint"
+jrun("create", lz, "--size", "1024x768")
+big1 = img(f"{ROOT}/big1.png", (1024, 768), (200, 30, 30, 255),
+           lambda d: d.rectangle([0, 0, 512, 384], fill=(30, 200, 60, 255)))
+big2 = img(f"{ROOT}/big2.png", (1024, 768), (30, 30, 220, 160))
+jrun("import", lz, big1, "--name", "l1")
+jrun("import", lz, big2, "--name", "l2")
+out = jrun("lazy-check", lz, "--viewport", "0,0,256,256")
+check("lazy viewport subset missing", 0 < out["first_missing"] <= 4)
+check("lazy sharp exact in viewport",
+      out["still_missing"] == 0 and out["diff_pixels_in_viewport"] == 0)
+out = jrun("lazy-check", lz)
+check("lazy full exact", out["diff_pixels_in_viewport"] == 0
+      and out["sharp_items"] > out["first_items"])
+out = jrun("lazy-check", lz, "--tile-cap", "4")
+check("lazy tile cache eviction cap", out["tile_cache"] <= 4
+      and out["diff_pixels_in_viewport"] == 0)
+# edit a not-yet-loaded tile: paint loads it first, export exact
+jrun("paint", lz, "--layer", "l2", "--x", "900", "--y", "700",
+     "--radius", "20", "--color", "#ffffff")
+jrun("export", lz, f"{ROOT}/lazy.png")
+px = Image.open(f"{ROOT}/lazy.png").convert("RGBA").getpixel((900, 700))
+check("edit unloaded tile", px[0] > 200 and px[1] > 200)
+
+
 print(f"{PASS} PASS")

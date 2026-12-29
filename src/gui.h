@@ -11,6 +11,8 @@ struct GuiOptions {
     QString screenshot;
     QString openSymbol;
     bool benchBoot = false;
+    bool benchSharp = false; // first frame + sharp viewport + pan-sharp
+    QString screenshotDrop; // show drop popup for this file in screenshot
     bool crunchReport = false;
     qint64 startMs = 0;
 };

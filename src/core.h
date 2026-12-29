@@ -170,14 +170,19 @@ struct Symbol {
 
 struct TileStore {
     QHash<QString, QImage> cache;
+    QVector<QString> cacheOrder; // LRU, front = oldest
+    int cacheCap = 640; // decoded tiles kept (~256 KB each); in-file only evict
     QHash<QString, QPair<qint64, qint64>> fileOffsets; // hash -> (payload offset, payload len)
     QSet<QString> inFile;
     QSet<QString> settledLossy; // "hash@quality": record already lossy-encoded at that quality
     QString filePath;
     QImage get(const QString &hash);
+    QImage peek(const QString &hash) const { return cache.value(hash); } // no decode
+    QImage decode(const QString &hash) const; // file read+decode, no cache (thread-safe)
+    void insert(const QString &hash, const QImage &img); // cache + evict over cap
     QString put(const QImage &tile); // returns hash
     QString putTemp(const QImage &tile); // deferred hash, resolved on save
-    void clearCache() { cache.clear(); }
+    void clearCache() { cache.clear(); cacheOrder.clear(); }
 };
 
 struct BlobStore {
@@ -187,6 +192,9 @@ struct BlobStore {
     QSet<QString> inFile;
     QString filePath;
     QByteArray get(const QString &hash);
+    bool has(const QString &hash) const {
+        return cache.contains(hash) || fileOffsets.contains(hash);
+    }
     QString put(const QByteArray &bytes, const QString &format); // content-addressed
     qint64 bytesOf(const QString &hash);
 };
@@ -200,6 +208,9 @@ struct Document {
     BlobStore blobs;
     QHash<QString, QImage> sourceCache; // decoded source images by blob/path key
     QHash<QString, QImage> modelRenderCache; // (hash,camera,light,size) -> render
+    QHash<QString, QImage> composedTileCache; // lazy per-tile compose (bounded)
+    QVector<QString> composedTileOrder;
+    QImage preview; // embedded PREV, shown under streaming tiles (root only)
     QStringList palette; // doc palette (empty = palette lives in QSettings only)
     QString sourceDefault = "embed"; // embed|linked (import default)
     QString storageDefault = "lossless"; // lossless|photo95|photo90
@@ -295,10 +306,29 @@ struct DrawItem {
 // multiply layer alpha by item.clip (inherit alpha); no-op without clip
 QImage applyClipAlpha(QImage layer, const DrawItem &item);
 struct PlacedMarker { Marker marker; QTransform xf; QString nodeName; };
+// Lazy viewport streaming (GUI): plain raster nodes emit per-tile items for
+// tiles intersecting viewport (canvas/symbol coords); undecoded tiles are
+// reported in missing instead of decoded. Export/save never pass this, so
+// they stay full-res exact. Filtered/perspective/flattened nodes stay eager.
+struct LazyMissing {
+    QString tileHash; // decode via TileStore::decode (empty if source)
+    QString sourceKey; // sourceCache key (empty if tile)
+    QString nodeId;
+    QPointF center; // canvas coords, for centre-out priority
+};
+struct LazyOptions {
+    QRectF viewport; // canvas coords; empty = everything
+    QVector<LazyMissing> *missing = nullptr;
+};
 void collectItems(Document &doc, const Symbol &sym, const QTransform &base, double opacity,
                   const QMap<QString, QString> &choices, int frame, int depth,
                   QVector<DrawItem> &items, QVector<PlacedMarker> *markers = nullptr,
-                  double imgScale = 1.0);
+                  double imgScale = 1.0, const LazyOptions *lazy = nullptr);
+// decode a source image without touching caches (worker-thread safe given
+// blob bytes / path); key matches sourceCache keying
+QString sourceCacheKey(const Node &node);
+QImage decodeSourceBytes(const QByteArray &bytes);
+QImage decodeSourceFile(const QString &path);
 QImage renderSymbolCpu(Document &doc, const Symbol &sym, double scale = 1.0,
                        const QMap<QString, QString> &choices = {}, int frame = -1);
 QImage renderNodeCpu(Document &doc, const Symbol &parent, const Node &node, QSize canvas);
@@ -393,6 +423,22 @@ bool importSvg(Document &doc, Symbol &sym, const QString &path, QString *err,
 bool exportSvg(Document &doc, const QString &outPath, bool outlineText, QString *err);
 QJsonObject stampExportJson(Document &doc);
 QPointF documentOrigin(Document &doc);
+
+// drop popup dispatch (GUI popup = these actions; CLI drop-plan mirrors it)
+QString dropCategory(const QString &path); // image|ppaint|svg|font|model|palette|unknown
+struct DropContext {
+    bool hasSelectedRaster = false;
+    bool hasSelectedText = false;
+    bool hasSelectedNode = false;
+};
+QStringList dropActions(const QString &category, const DropContext &ctx);
+QString dropActionLabel(const QString &action);
+QJsonObject dropPlanJson(const QStringList &files, const DropContext &ctx);
+QStringList parsePaletteFile(const QString &path, QString *err = nullptr); // .gpl/.json
+int importSymbolsFrom(Document &doc, Document &other, QString *err = nullptr);
+bool linkFontFile(Document &doc, Node &node, const QString &path, QString *err = nullptr);
+bool copyFontToShared(const QString &path, QString *err = nullptr);
+bool setMaskFromFile(Document &doc, Node &node, const QString &path, QString *err = nullptr);
 
 // per-tab workspace, persisted outside the .ppaint (QSettings)
 struct Workspace {

@@ -1717,24 +1717,37 @@ static QByteArray tileRaw(const QImage &t) {
     raw.append((const char *)t.constBits(), t.height() * t.bytesPerLine());
     return raw;
 }
+void TileStore::insert(const QString &hash, const QImage &img) {
+    if (img.isNull()) return;
+    if (!cache.contains(hash)) cacheOrder.append(hash);
+    cache[hash] = img;
+    // evict oldest in-file tiles over cap; tmp:/unwritten tiles are pinned
+    // (they exist nowhere else until save)
+    while (cache.size() > cacheCap) {
+        int at = -1;
+        for (int i = 0; i < cacheOrder.size(); i++)
+            if (inFile.contains(cacheOrder[i])) { at = i; break; }
+        if (at < 0) break;
+        cache.remove(cacheOrder[at]);
+        cacheOrder.remove(at);
+    }
+}
 QString TileStore::put(const QImage &tileIn) {
     QImage tile = tileIn.convertToFormat(QImage::Format_RGBA8888);
     QByteArray head;
     head.append(QString("%1x%2:").arg(tile.width()).arg(tile.height()).toLatin1());
     QString hash = sha256Hex(head + tileRaw(tile));
-    if (!cache.contains(hash)) cache[hash] = tile;
+    if (!cache.contains(hash)) insert(hash, tile);
     return hash;
 }
 static quint32 crc32(const uchar *data, qsizetype len); // defined with format code
 QString TileStore::putTemp(const QImage &tileIn) {
     static int counter = 0;
     QString id = QString("tmp:%1").arg(++counter);
-    cache[id] = tileIn.convertToFormat(QImage::Format_RGBA8888);
+    insert(id, tileIn.convertToFormat(QImage::Format_RGBA8888));
     return id;
 }
-QImage TileStore::get(const QString &hash) {
-    auto it = cache.find(hash);
-    if (it != cache.end()) return it.value();
+QImage TileStore::decode(const QString &hash) const {
     auto off = fileOffsets.find(hash);
     if (off == fileOffsets.end() || filePath.isEmpty()) return {};
     QFile f(filePath);
@@ -1749,7 +1762,6 @@ QImage TileStore::get(const QString &hash) {
         QImage img(w, h, QImage::Format_RGBA8888);
         img.fill(QColor(uchar(payload[69]), uchar(payload[70]),
                         uchar(payload[71]), uchar(payload[72])));
-        cache[hash] = img;
         return img;
     }
     if (filter >= 2 && filter <= 5) { // WebP; 4/5 = constant-alpha byte first
@@ -1767,7 +1779,6 @@ QImage TileStore::get(const QString &hash) {
                 uchar *row = img.scanLine(y);
                 for (int x = 0; x < w; x++) row[x * 4 + 3] = uchar(constAlpha);
             }
-        cache[hash] = img;
         return img;
     }
     QByteArray comp = payload.mid(69);
@@ -1783,7 +1794,13 @@ QImage TileStore::get(const QString &hash) {
     }
     QImage img(w, h, QImage::Format_RGBA8888);
     memcpy(img.bits(), raw.constData(), raw.size());
-    cache[hash] = img;
+    return img;
+}
+QImage TileStore::get(const QString &hash) {
+    auto it = cache.find(hash);
+    if (it != cache.end()) return it.value();
+    QImage img = decode(hash);
+    if (!img.isNull()) insert(hash, img);
     return img;
 }
 
@@ -1822,13 +1839,21 @@ bool hasSourceBase(const Node &node) {
     return !node.sourceBlob.isEmpty() || (node.linked && !node.sourcePath.isEmpty());
 }
 bool sourceMissing(Document &doc, const Node &node) {
-    if (!node.sourceBlob.isEmpty()) return doc.blobs.get(node.sourceBlob).isEmpty();
+    if (!node.sourceBlob.isEmpty()) return !doc.blobs.has(node.sourceBlob);
     if (node.linked && !node.sourcePath.isEmpty()) return !QFile::exists(node.sourcePath);
     return false;
 }
+QString sourceCacheKey(const Node &node) {
+    return !node.sourceBlob.isEmpty() ? "blob:" + node.sourceBlob
+                                      : "path:" + node.sourcePath + "@" + node.sourceHash;
+}
+QImage decodeSourceBytes(const QByteArray &bytes) { return decodeImageBytes(bytes); }
+QImage decodeSourceFile(const QString &path) {
+    QString e;
+    return loadImageFile(path, &e);
+}
 static QImage sourceImage(Document &doc, const Node &node) {
-    QString key = !node.sourceBlob.isEmpty() ? "blob:" + node.sourceBlob
-                                             : "path:" + node.sourcePath + "@" + node.sourceHash;
+    QString key = sourceCacheKey(node);
     auto it = doc.sourceCache.find(key);
     if (it != doc.sourceCache.end()) return it.value();
     QImage img;
@@ -3056,9 +3081,150 @@ static void attachInheritClip(const Symbol &sym, const QTransform &base, double 
     }
 }
 
+// one lazy tile of a plain raster node; empty image + missing filled when a
+// component tile/source is not decoded yet
+static QImage lazyTileImage(Document &doc, const Node &node, int tx, int ty,
+                            const QTransform &xf, const LazyOptions &lazy) {
+    QString key = QString("%1,%2").arg(tx).arg(ty);
+    QString baseHash = node.tiles.value(key);
+    QString deltaHash = node.deltaTiles.value(key);
+    QString maskHash = node.maskTiles.value(key);
+    bool srcBase = hasSourceBase(node);
+    QString ckey = node.id + "|" + key + "|" + baseHash + "|" + deltaHash + "|" +
+                   maskHash + (node.maskEnabled ? (node.maskInvert ? "|mi" : "|m") : "") +
+                   (srcBase ? "|" + sourceCacheKey(node) : "");
+    auto cit = doc.composedTileCache.find(ckey);
+    if (cit != doc.composedTileCache.end()) return cit.value();
+    QPointF center = xf.map(QPointF(tx * TILE + TILE / 2, ty * TILE + TILE / 2));
+    auto missTile = [&](const QString &hash) {
+        if (lazy.missing && !hash.isEmpty())
+            lazy.missing->append({hash, {}, node.id, center});
+    };
+    if (!srcBase && deltaHash.isEmpty() && !node.maskEnabled) {
+        QImage t = doc.tiles.peek(baseHash);
+        if (t.isNull()) { missTile(baseHash); return {}; }
+        return t; // no copy: texture cache key stays stable
+    }
+    QImage img(TILE, TILE, QImage::Format_RGBA8888);
+    img.fill(Qt::transparent);
+    QPainter p(&img);
+    if (srcBase) {
+        QImage src = doc.sourceCache.value(sourceCacheKey(node));
+        if (src.isNull()) {
+            if (sourceMissing(doc, node)) {
+                p.fillRect(QRect(0, 0, TILE, TILE), QColor(255, 0, 255, 90));
+            } else {
+                if (lazy.missing)
+                    lazy.missing->append({{}, sourceCacheKey(node), node.id, center});
+                return {};
+            }
+        } else {
+            p.drawImage(0, 0, src, tx * TILE, ty * TILE, TILE, TILE);
+        }
+    } else if (!baseHash.isEmpty()) {
+        QImage t = doc.tiles.peek(baseHash);
+        if (t.isNull()) { missTile(baseHash); return {}; }
+        p.drawImage(0, 0, t);
+    }
+    if (!deltaHash.isEmpty()) {
+        QImage t = doc.tiles.peek(deltaHash);
+        if (t.isNull()) { missTile(deltaHash); return {}; }
+        p.drawImage(0, 0, t);
+    }
+    p.end();
+    if (node.maskEnabled && !maskHash.isEmpty()) {
+        QImage m = doc.tiles.peek(maskHash);
+        if (m.isNull()) { missTile(maskHash); return {}; }
+        for (int y = 0; y < TILE; y++) {
+            uchar *px = img.scanLine(y);
+            const uchar *mx = m.constScanLine(qMin(y, m.height() - 1));
+            for (int x = 0; x < TILE; x++) {
+                int v = mx[qMin(x, m.width() - 1) * 4];
+                if (node.maskInvert) v = 255 - v;
+                px[x * 4 + 3] = uchar(px[x * 4 + 3] * v / 255);
+            }
+        }
+    }
+    if (!doc.composedTileCache.contains(ckey))
+        doc.composedTileOrder.append(ckey);
+    doc.composedTileCache[ckey] = img;
+    while (doc.composedTileCache.size() > 640 && !doc.composedTileOrder.isEmpty()) {
+        doc.composedTileCache.remove(doc.composedTileOrder.first());
+        doc.composedTileOrder.removeFirst();
+    }
+    return img;
+}
+static bool lazyRasterItems(Document &doc, const Node &node, const QTransform &xf,
+                            double op, bool dataOnly, const LazyOptions &lazy,
+                            QVector<DrawItem> &items) {
+    if (!node.islands.isEmpty() && node.maskEnabled && !node.maskTiles.isEmpty())
+        return false; // mask over islands: eager compose (rare)
+    // tile coords present in any map, plus source grid
+    QSet<QPair<int, int>> coords;
+    auto addMap = [&](const QMap<QString, QString> &m) {
+        for (auto it = m.begin(); it != m.end(); ++it) {
+            auto parts = it.key().split(',');
+            if (parts.size() == 2) coords.insert({parts[0].toInt(), parts[1].toInt()});
+        }
+    };
+    addMap(node.tiles); addMap(node.deltaTiles);
+    if (hasSourceBase(node))
+        for (int ty = 0; ty * TILE < qMax(1, node.contentH); ty++)
+            for (int tx = 0; tx * TILE < qMax(1, node.contentW); tx++)
+                coords.insert({tx, ty});
+    QVector<QPair<int, int>> sorted(coords.begin(), coords.end());
+    std::sort(sorted.begin(), sorted.end(),
+              [](const QPair<int, int> &a, const QPair<int, int> &b) {
+                  return a.second != b.second ? a.second < b.second : a.first < b.first;
+              });
+    for (auto [tx, ty] : sorted) {
+        QTransform txf = QTransform::fromTranslate(tx * TILE, ty * TILE) * xf;
+        if (!lazy.viewport.isEmpty() &&
+            !txf.mapRect(QRectF(0, 0, TILE, TILE)).intersects(lazy.viewport))
+            continue; // off-screen: not decoded, not missing
+        QImage img = lazyTileImage(doc, node, tx, ty, xf, lazy);
+        if (img.isNull()) continue; // streaming; preview underlay covers
+        DrawItem it;
+        it.img = img; it.xf = txf; it.blend = node.blend; it.opacity = op;
+        it.name = node.name; it.dataOnly = dataOnly;
+        items.append(it);
+    }
+    for (auto &isl : node.islands) {
+        QTransform ixf = QTransform::fromTranslate(isl.x, isl.y) * xf;
+        if (!lazy.viewport.isEmpty() &&
+            !ixf.mapRect(QRectF(0, 0, isl.w, isl.h)).intersects(lazy.viewport))
+            continue;
+        QImage t = doc.tiles.peek(isl.hash);
+        if (t.isNull()) {
+            if (lazy.missing)
+                lazy.missing->append({isl.hash, {}, node.id,
+                                      ixf.map(QPointF(isl.w / 2, isl.h / 2))});
+            continue;
+        }
+        QImage img = t;
+        if (isl.alphaContour && isl.contour.size() >= 3) {
+            img = QImage(qMax(1, isl.w), qMax(1, isl.h), QImage::Format_RGBA8888);
+            img.fill(Qt::transparent);
+            QPainter p(&img);
+            QPainterPath path;
+            path.addPolygon(QPolygonF(isl.contour));
+            path.closeSubpath();
+            p.setClipPath(path);
+            p.drawImage(QRect(0, 0, isl.w, isl.h), t);
+            p.end();
+        }
+        DrawItem it;
+        it.img = img; it.xf = ixf; it.blend = node.blend; it.opacity = op;
+        it.name = node.name; it.dataOnly = dataOnly;
+        items.append(it);
+    }
+    return true;
+}
+
 void collectItems(Document &doc, const Symbol &sym, const QTransform &base, double opacity,
                   const QMap<QString, QString> &choices, int frame, int depth,
-                  QVector<DrawItem> &items, QVector<PlacedMarker> *markers, double imgScale) {
+                  QVector<DrawItem> &items, QVector<PlacedMarker> *markers, double imgScale,
+                  const LazyOptions *lazy) {
     if (depth > MAX_DEPTH) return;
     double rs = imgScale > 0 ? imgScale : 1.0; // rasterize scale for text/shape/persp
     int scopeStart = items.size(); // inherit alpha clips to below in this list only
@@ -3129,6 +3295,9 @@ void collectItems(Document &doc, const Symbol &sym, const QTransform &base, doub
             it.blend = node.blend; it.opacity = op; it.name = node.name;
             it.dataOnly = dataOnly;
             items.append(it);
+        } else if (node.type == "raster" && lazy && node.filters.isEmpty() &&
+                   lazyRasterItems(doc, node, xf, op, dataOnly, *lazy, items)) {
+            // streamed per-tile items appended (missing reported via lazy)
         } else if (node.type == "raster") {
             DrawItem it;
             QPoint off;
@@ -3160,7 +3329,7 @@ void collectItems(Document &doc, const Symbol &sym, const QTransform &base, doub
             } else {
                 Symbol tmp; tmp.w = sym.w; tmp.h = sym.h; tmp.nodes = node.children;
                 tmp.variantGroups = sym.variantGroups;
-                collectItems(doc, tmp, xf, op, choices, frame, depth + 1, items, markers, imgScale);
+                collectItems(doc, tmp, xf, op, choices, frame, depth + 1, items, markers, imgScale, lazy);
             }
         } else if (node.type == "instance") {
             const Symbol *target = doc.symbol(node.symbolId);
@@ -3177,7 +3346,7 @@ void collectItems(Document &doc, const Symbol &sym, const QTransform &base, doub
                 it.opacity = op; it.name = node.name; it.dataOnly = dataOnly;
                 items.append(it);
             } else {
-                collectItems(doc, *target, xf, op, node.variantChoices, f, depth + 1, items, markers, imgScale);
+                collectItems(doc, *target, xf, op, node.variantChoices, f, depth + 1, items, markers, imgScale, lazy);
             }
         } else if (node.type == "stamp" &&
                    (node.inheritAlpha || hasMask || !node.filters.isEmpty() ||
@@ -3583,7 +3752,7 @@ static QByteArray tilePayloadFor(const TileJob &job, int effort) {
         return verbatim;
     return best;
 }
-static QByteArray makePreview(Document &doc) {
+static QByteArray makePreview(Document &doc, QImage *imgOut = nullptr) {
     const Symbol *root = doc.root();
     if (!root) return {};
     double scale = qMin(1.0, 512.0 / qMax(1, qMax(root->w, root->h)));
@@ -3605,6 +3774,7 @@ static QByteArray makePreview(Document &doc) {
         p.restore();
     }
     p.end();
+    if (imgOut) *imgOut = img;
     QByteArray webp = encodeWebP(img, 80);
     if (webp.size() > 98304) webp = encodeWebP(img, 50);
     if (webp.size() > 98304) {
@@ -3685,7 +3855,7 @@ bool saveDocument(Document &doc, const QString &path, bool forceFull, QString *e
     parallelFor(jobs.size(), [&](int i) { payloads[i] = tilePayloadFor(jobs[i], effort); });
     for (int i = 0; i < jobs.size(); i++)
         if (payloads[i].isEmpty()) { if (err) *err = "tile encode failed"; return false; }
-    QByteArray preview = makePreview(doc);
+    QByteArray preview = makePreview(doc, &doc.preview);
     QByteArray mani = QJsonDocument(doc.manifest()).toJson(QJsonDocument::Compact);
     // source blobs to write (new ones on append, all referenced on full)
     QVector<QString> blobJobs;
@@ -3820,6 +3990,8 @@ bool loadDocument(const QString &path, Document &doc, QString *err) {
     QJsonDocument jd = QJsonDocument::fromJson(scan.manifest);
     if (!Document::fromManifest(jd.object(), doc, err)) return false;
     doc.filePath = path;
+    if (!scan.preview.isEmpty())
+        doc.preview = decodeImageBytes(previewPayloadBytes(scan.preview, nullptr));
     doc.tiles.filePath = path;
     doc.tiles.fileOffsets = scan.tileOffsets;
     doc.tiles.inFile.clear();
@@ -5191,6 +5363,189 @@ bool importSvg(Document &doc, Symbol &sym, const QString &path, QString *err,
 
 
 // ---- workspace / session (QSettings, never in the .ppaint) ----
+
+// ---- drop popup dispatch ----
+QString dropCategory(const QString &path) {
+    QString ext = QFileInfo(path).suffix().toLower();
+    if (ext == "ppaint") return "ppaint";
+    if (ext == "svg") return "svg";
+    if (QStringList{"png", "jpg", "jpeg", "webp", "avif", "jxl", "gif", "bmp",
+                    "tif", "tiff"}.contains(ext))
+        return "image";
+    if (QStringList{"ttf", "otf", "ttc", "woff", "woff2"}.contains(ext)) return "font";
+    if (QStringList{"glb", "gltf", "obj"}.contains(ext)) return "model";
+    if (QStringList{"gpl", "ase", "json"}.contains(ext)) return "palette";
+    return "unknown";
+}
+QStringList dropActions(const QString &category, const DropContext &ctx) {
+    if (category == "image") {
+        QStringList a{"kitbash", "kitbash-linked", "new-tab"};
+        if (ctx.hasSelectedRaster) a += QStringList{"replace", "mask"};
+        a.append("symbol");
+        return a;
+    }
+    if (category == "ppaint") return {"open-tab", "import-symbols"};
+    if (category == "svg") return {"svg-shapes", "kitbash", "new-tab"};
+    if (category == "font") {
+        QStringList a;
+        if (ctx.hasSelectedText) a.append("link-font");
+        a.append("shared-font");
+        return a;
+    }
+    if (category == "model") return {"model-here", "new-tab"};
+    if (category == "palette") return {"load-palette"};
+    return {};
+}
+QString dropActionLabel(const QString &action) {
+    static const QMap<QString, QString> labels{
+        {"kitbash", "Kitbash here"}, {"kitbash-linked", "Kitbash linked"},
+        {"new-tab", "New tab"}, {"replace", "Replace selected source"},
+        {"mask", "Set as mask of selected"}, {"symbol", "Make symbol here"},
+        {"open-tab", "Open tab"}, {"import-symbols", "Import symbols here"},
+        {"svg-shapes", "Import shapes here"}, {"link-font", "Link for selected text"},
+        {"shared-font", "Add to shared fonts"}, {"model-here", "Add model here"},
+        {"load-palette", "Load palette"}};
+    return labels.value(action, action);
+}
+QJsonObject dropPlanJson(const QStringList &files, const DropContext &ctx) {
+    QJsonArray groups;
+    QMap<QString, QStringList> byCat;
+    QStringList order;
+    for (auto &f : files) {
+        QString c = dropCategory(f);
+        if (!byCat.contains(c)) order.append(c);
+        byCat[c].append(f);
+    }
+    for (auto &c : order) {
+        QJsonArray acts;
+        for (auto &a : dropActions(c, ctx))
+            acts.append(QJsonObject{{"action", a}, {"label", dropActionLabel(a)}});
+        groups.append(QJsonObject{{"category", c},
+                                  {"files", QJsonArray::fromStringList(byCat[c])},
+                                  {"count", int(byCat[c].size())},
+                                  {"actions", acts}});
+    }
+    return {{"groups", groups}};
+}
+QStringList parsePaletteFile(const QString &path, QString *err) {
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        if (err) *err = "cannot open " + path;
+        return {};
+    }
+    QByteArray data = f.readAll();
+    QString ext = QFileInfo(path).suffix().toLower();
+    QStringList out;
+    auto addHex = [&](const QString &hex) {
+        QColor c(hex);
+        if (c.isValid() && !out.contains(c.name(QColor::HexArgb)))
+            out.append(c.name(QColor::HexArgb));
+    };
+    if (ext == "gpl") { // GIMP palette: "R G B name" lines
+        for (auto &line : QString::fromUtf8(data).split('\n')) {
+            auto parts = line.trimmed().split(QRegularExpression("\\s+"));
+            if (parts.size() >= 3) {
+                bool ok1, ok2, ok3;
+                int r = parts[0].toInt(&ok1), g = parts[1].toInt(&ok2),
+                    b = parts[2].toInt(&ok3);
+                if (ok1 && ok2 && ok3 && r <= 255 && g <= 255 && b <= 255)
+                    addHex(QColor(r, g, b).name(QColor::HexArgb));
+            }
+        }
+    } else if (ext == "json") {
+        QJsonDocument jd = QJsonDocument::fromJson(data);
+        std::function<void(const QJsonValue &)> walk = [&](const QJsonValue &v) {
+            if (v.isString()) {
+                QString s = v.toString().trimmed();
+                if (s.startsWith('#') && (s.size() == 7 || s.size() == 9)) addHex(s);
+            } else if (v.isArray()) {
+                for (auto e : v.toArray()) walk(e);
+            } else if (v.isObject()) {
+                for (auto e : v.toObject()) walk(e);
+            }
+        };
+        walk(jd.isArray() ? QJsonValue(jd.array()) : QJsonValue(jd.object()));
+    } else {
+        if (err) *err = "palette format not supported: ." + ext + " (gpl/json only)";
+        return {};
+    }
+    if (out.isEmpty() && err) *err = "no colours found in " + path;
+    return out;
+}
+int importSymbolsFrom(Document &doc, Document &other, QString *err) {
+    // copy referenced tiles/blobs across (content-addressed: same hashes)
+    for (auto &h : other.referencedTiles()) {
+        if (doc.tiles.cache.contains(h) || doc.tiles.inFile.contains(h)) continue;
+        QImage t = other.tiles.get(h);
+        if (!t.isNull()) doc.tiles.insert(h, t);
+    }
+    for (auto &h : other.referencedBlobs()) {
+        if (doc.blobs.has(h)) continue;
+        QByteArray b = other.blobs.get(h);
+        if (!b.isEmpty()) doc.blobs.put(b, other.blobs.formats.value(h));
+    }
+    QMap<QString, QString> remap; // other symbol id -> new id here
+    for (auto &s : other.symbols) remap[s.id] = newId();
+    int count = 0;
+    for (auto &s : other.symbols) {
+        Symbol copy = s;
+        copy.id = remap[s.id];
+        copy.name = uniqueSymbolName(doc, s.id == other.rootId && !other.name.isEmpty()
+                                             ? other.name : s.name);
+        std::function<void(QVector<Node> &)> fix = [&](QVector<Node> &nodes) {
+            for (auto &n : nodes) {
+                n.id = newId();
+                if (remap.contains(n.symbolId)) n.symbolId = remap[n.symbolId];
+                for (auto &pl : n.placements)
+                    if (remap.contains(pl.symbolId)) pl.symbolId = remap[pl.symbolId];
+                fix(n.children);
+            }
+        };
+        fix(copy.nodes);
+        doc.symbols.append(copy);
+        count++;
+    }
+    if (count == 0 && err) *err = "no symbols in other document";
+    return count;
+}
+bool linkFontFile(Document &doc, Node &node, const QString &path, QString *err) {
+    if (node.type != "text") { if (err) *err = "selected node is not text"; return false; }
+    if (!QFile::exists(path)) { if (err) *err = "font file missing: " + path; return false; }
+    node.fontHash = fileSha256(path);
+    QString abs = QFileInfo(path).absoluteFilePath();
+    if (!doc.filePath.isEmpty()) {
+        QString rel = QFileInfo(doc.filePath).absoluteDir().relativeFilePath(abs);
+        node.fontPath = rel.startsWith("../..") ? abs : rel;
+    } else node.fontPath = abs;
+    QString fam = loadFontFile(abs);
+    if (!fam.isEmpty()) node.fontFamily = fam;
+    refreshTextLayout(doc, node);
+    return true;
+}
+bool copyFontToShared(const QString &path, QString *err) {
+    QString dir = sharedFontDir();
+    if (!QDir().mkpath(dir)) { if (err) *err = "cannot create " + dir; return false; }
+    QString dst = dir + "/" + QFileInfo(path).fileName();
+    if (QFileInfo(path).absoluteFilePath() == QFileInfo(dst).absoluteFilePath())
+        return true;
+    QFile::remove(dst);
+    if (!QFile::copy(path, dst)) {
+        if (err) *err = "cannot copy font to " + dst;
+        return false;
+    }
+    return true;
+}
+bool setMaskFromFile(Document &doc, Node &node, const QString &path, QString *err) {
+    QImage mask = loadImageFile(path, err);
+    if (mask.isNull()) return false;
+    Node tmp; tmp.type = "raster";
+    sliceIntoTiles(doc, tmp, mask);
+    node.maskTiles = tmp.tiles;
+    node.maskEnabled = true;
+    node.maskInvert = false;
+    return true;
+}
+
 QJsonObject Workspace::toJson() const {
     QJsonObject o{{"zoom", zoom}, {"pan", QJsonArray{panX, panY}}, {"fitted", fitted},
                   {"selected", selectedId}, {"tool", tool}, {"brush", brushSize},
