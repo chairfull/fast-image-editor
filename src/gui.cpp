@@ -456,6 +456,8 @@ public:
     bool dragging = false, panning = false, painting = false;
     bool markerDragging = false, stampPainting = false;
     bool shapeDragging = false;
+    bool orbiting = false; // Ctrl+drag on a model node
+    double orbitStartYaw = 0, orbitStartPitch = 0;
     QPointF shapeStartCanvas;
     QVector<QPointF> polyPoints; // in-progress polygon, canvas coords
     int dragCorner = -1; // perspective corner index
@@ -970,6 +972,17 @@ protected:
             if (n && n->type == "raster") { win->snapshot(); floodFill(n, c); }
             return;
         }
+        if (win->tool == TMove && (e->modifiers() & Qt::ControlModifier)) {
+            if (Node *picked = pickNode(c); picked && picked->type == "model") {
+                selectNode(picked);
+                win->snapshot();
+                orbiting = true;
+                orbitStartYaw = picked->camYaw;
+                orbitStartPitch = picked->camPitch;
+                win->setStatus("orbit: Ctrl+drag (move = plain drag)");
+                return;
+            }
+        }
         QTransform pxf;
         if (Node *picked = pickNode(c, &pxf)) {
             selectNode(picked);
@@ -1047,6 +1060,16 @@ protected:
             refreshItems();
             return;
         }
+        if (orbiting) {
+            Node *n = win->selectedNode();
+            if (!n) return;
+            QPointF total = e->position() - dragStart;
+            n->camYaw = orbitStartYaw + total.x() * 0.5;
+            n->camPitch = qBound(-89.0, orbitStartPitch + total.y() * 0.5, 89.0);
+            win->touch();
+            refreshItems();
+            return;
+        }
         if (dragging) {
             Node *n = win->selectedNode();
             if (!n) return;
@@ -1110,7 +1133,7 @@ protected:
             win->wsChanged();
             win->refreshAll();
         }
-        dragging = panning = painting = false;
+        dragging = panning = painting = orbiting = false;
         markerDragging = stampPainting = false;
         dragMarkerIndex = -1;
     }
@@ -1136,10 +1159,27 @@ protected:
             e->acceptProposedAction();
             return;
         }
-        QStringList docs, imgs;
+        QStringList docs, imgs, models;
         for (auto &url : e->mimeData()->urls()) {
             QString path = url.toLocalFile();
-            (path.endsWith(".ppaint") ? docs : imgs).append(path);
+            QString lower = path.toLower();
+            if (lower.endsWith(".ppaint")) docs.append(path);
+            else if (lower.endsWith(".obj") || lower.endsWith(".gltf") ||
+                     lower.endsWith(".glb")) models.append(path);
+            else imgs.append(path);
+        }
+        if (!models.isEmpty()) {
+            win->snapshot();
+            QPointF c = toCanvas(e->position());
+            for (auto &path : models) {
+                QString err;
+                Node n = makeModelNode(win->doc(), path, "", &err);
+                if (!err.isEmpty()) continue;
+                n.x = c.x(); n.y = c.y();
+                win->viewSym()->nodes.append(n);
+                win->selected = n.id;
+            }
+            win->refreshAll();
         }
         for (auto &d : docs) win->openFileTab(d);
         if (!imgs.isEmpty()) {
@@ -1672,7 +1712,8 @@ bool MainWin::hasVectorish() {
         std::function<bool(const QVector<Node> &)> walk =
             [&](const QVector<Node> &ns) {
                 for (auto &n : ns) {
-                    if (n.type == "text" || n.type == "shape" || n.hasPersp)
+                    if (n.type == "text" || n.type == "shape" ||
+                        n.type == "model" || n.hasPersp)
                         return true;
                     if (walk(n.children)) return true;
                 }
@@ -1916,17 +1957,25 @@ void MainWin::refreshNodeProps() {
             }
         });
         row->addWidget(tag);
+        auto *mode = new QComboBox(nodeBox);
+        mode->addItems({"filled", "outline", "both"});
+        mode->setCurrentText(n->shapeMode);
+        mode->setToolTip("Filled, outline, or both — nothing fancier");
+        connect(mode, &QComboBox::currentTextChanged, this, [this, node](const QString &t) {
+            if (Node *nd = node()) { snapshot(); nd = node(); nd->shapeMode = t; refreshAll(); }
+        });
+        row->addWidget(mode);
         nodeLayout->addLayout(row);
         auto *row2 = new QHBoxLayout();
         row2->addWidget(colorBtn("Fill", n->fill == "none" ? "#3a7bd5" : n->fill,
                                  [](Node *nd, const QString &c) { nd->fill = c; }));
         row2->addWidget(colorBtn("Fill2", n->fill2.isEmpty() ? "#ffffff" : n->fill2,
                                  [](Node *nd, const QString &c) { nd->fill2 = c; }));
-        row2->addWidget(colorBtn("Stroke", n->shapeStroke == "none" ? "#1e1e1e" : n->shapeStroke,
+        row2->addWidget(colorBtn("Outline", n->shapeStroke == "none" ? "#1e1e1e" : n->shapeStroke,
                                  [](Node *nd, const QString &c) { nd->shapeStroke = c; }));
         auto *sw = new QSpinBox(nodeBox);
         sw->setRange(0, 128); sw->setValue(int(n->shapeStrokeW));
-        sw->setToolTip("Stroke width");
+        sw->setToolTip("Outline width");
         sw->setKeyboardTracking(false);
         connect(sw, &QSpinBox::valueChanged, this, [this, node](int v) {
             if (Node *nd = node()) {
@@ -1936,6 +1985,82 @@ void MainWin::refreshNodeProps() {
         });
         row2->addWidget(sw);
         nodeLayout->addLayout(row2);
+    }
+    if (n->type == "model") {
+        ModelInfo mi = modelInfo(doc(), *n);
+        auto *status = new QLabel(
+            mi.missing ? QString("model missing: %1").arg(n->modelPath)
+            : mi.hashMismatch ? QString("model changed on disk: %1").arg(n->modelPath)
+            : QString("%1 · %2 tris%3").arg(n->modelPath).arg(mi.triCount)
+                  .arg(mi.unsupported.isEmpty()
+                           ? "" : " · " + mi.unsupported.join(", ")),
+            nodeBox);
+        status->setWordWrap(true);
+        if (mi.missing || mi.hashMismatch)
+            status->setStyleSheet("color:#e8a33d");
+        nodeLayout->addWidget(status);
+        auto spinRow = [&](const QString &label, double val, int lo, int hi,
+                           const QString &tip,
+                           std::function<void(Node *, double)> apply) {
+            auto *row = new QHBoxLayout();
+            row->addWidget(new QLabel(label, nodeBox));
+            auto *spin = new QSpinBox(nodeBox);
+            spin->setRange(lo, hi);
+            spin->setValue(int(val));
+            spin->setToolTip(tip);
+            spin->setKeyboardTracking(false);
+            connect(spin, &QSpinBox::valueChanged, this,
+                    [this, node, apply](int v) {
+                        Node *nd = node();
+                        if (!nd) return;
+                        snapshot();
+                        nd = node();
+                        apply(nd, v);
+                        touch();
+                        canvas->refreshItems();
+                    });
+            row->addWidget(spin, 1);
+            nodeLayout->addLayout(row);
+        };
+        spinRow("Yaw", n->camYaw, -360, 360, "Camera yaw (Ctrl+drag canvas to orbit)",
+                [](Node *nd, double v) { nd->camYaw = v; });
+        spinRow("Pitch", n->camPitch, -89, 89, "Camera pitch",
+                [](Node *nd, double v) { nd->camPitch = v; });
+        spinRow("FOV", n->camFov, 5, 120, "Camera field of view",
+                [](Node *nd, double v) { nd->camFov = v; });
+        spinRow("Light", n->lightYaw, -360, 360, "Light yaw",
+                [](Node *nd, double v) { nd->lightYaw = v; });
+        auto *btnRow = new QHBoxLayout();
+        auto *relinkBtn = new QPushButton("Relink…", nodeBox);
+        relinkBtn->setToolTip("Reference a model file by path; never packed");
+        connect(relinkBtn, &QPushButton::clicked, this, [this]() {
+            QString f = QFileDialog::getOpenFileName(
+                this, "Relink model (referenced, not packed)", {},
+                "Models (*.obj *.gltf *.glb);;All (*)");
+            if (f.isEmpty()) return;
+            snapshot();
+            QString e;
+            if (Node *sel = selectedNode(); sel && !relinkModel(doc(), *sel, f, &e))
+                QMessageBox::warning(this, "photon-paint", e);
+            refreshAll();
+        });
+        btnRow->addWidget(relinkBtn);
+        auto *framesBtn = new QPushButton("Turntable…", nodeBox);
+        framesBtn->setToolTip("Export 8-frame yaw sweep strip + manifest");
+        connect(framesBtn, &QPushButton::clicked, this, [this]() {
+            Node *sel = selectedNode();
+            if (!sel) return;
+            QString path = QFileDialog::getSaveFileName(
+                this, "Turntable strip", sel->name + "-turntable.png",
+                "PNG (*.png)");
+            if (path.isEmpty()) return;
+            QString e;
+            if (!exportModelFrames(doc(), *sel, 8, path, &e))
+                QMessageBox::warning(this, "photon-paint", e);
+            else setStatus("turntable: " + path);
+        });
+        btnRow->addWidget(framesBtn);
+        nodeLayout->addLayout(btnRow);
     }
     // perspective (any visual node): tilt spins + drag orange corners
     {
@@ -2326,9 +2451,15 @@ void MainWin::refreshLayers() {
                            : k == "missing" ? " [missing!]"
                            : k == "islands" ? " [isl]" : "";
                 }
+                if (n.type == "model") {
+                    ModelInfo mi = modelInfo(doc(), n);
+                    kind = mi.missing ? " [model missing!]"
+                           : mi.hashMismatch ? " [model changed]" : " [model]";
+                }
                 QString label = QString("%1%2 %3 %4%5")
                                     .arg(indent, fold, n.visible ? "◉" : "○", n.name,
-                                         n.type == "raster" ? kind : " [" + n.type + "]");
+                                         n.type == "raster" || n.type == "model"
+                                             ? kind : " [" + n.type + "]");
                 auto *item = new QListWidgetItem(label, layerList);
                 item->setData(Qt::UserRole, n.id);
                 item->setData(Qt::UserRole + 1, int(rows.size()) - 1);
@@ -2891,6 +3022,20 @@ int runGui(const GuiOptions &opts) {
                                     win.refreshAll();
                                 });
                         }
+                        if (n && n->type == "model") {
+                            menu.addAction("Relink model…", &win, [&win]() {
+                                QString f = QFileDialog::getOpenFileName(
+                                    &win, "Relink model (referenced, not packed)", {},
+                                    "Models (*.obj *.gltf *.glb);;All (*)");
+                                if (f.isEmpty()) return;
+                                win.snapshot();
+                                QString e;
+                                if (Node *sel = win.selectedNode();
+                                    sel && !relinkModel(win.doc(), *sel, f, &e))
+                                    QMessageBox::warning(&win, "photon-paint", e);
+                                win.refreshAll();
+                            });
+                        }
                         if (n && n->type == "text") {
                             menu.addAction("Edit text…", &win, [&win]() { win.editTextDialog(); });
                             menu.addAction("Link font…", &win, [&win]() { win.relinkFontDialog(); });
@@ -3047,6 +3192,27 @@ int runGui(const GuiOptions &opts) {
         QString e;
         if (!exportSeparate(win.doc(), dir, &e)) QMessageBox::warning(&win, "photon-paint", e);
         else win.setStatus("exported layers to " + dir);
+    });
+    fileMenu->addAction("Import model…", &win, [&win]() {
+        QStringList files = QFileDialog::getOpenFileNames(
+            &win, "Import 3D model (referenced, not packed)", {},
+            "Models (*.obj *.gltf *.glb);;All (*)");
+        if (files.isEmpty()) return;
+        win.snapshot();
+        for (auto &f : files) {
+            QString e;
+            Node n = makeModelNode(win.doc(), f, "", &e);
+            if (!e.isEmpty()) {
+                QMessageBox::warning(&win, "photon-paint", e);
+                continue;
+            }
+            n.x = win.viewW() / 2 - n.modelW / 2;
+            n.y = win.viewH() / 2 - n.modelH / 2;
+            win.viewSym()->nodes.append(n);
+            win.selected = n.id;
+        }
+        win.refreshAll();
+        win.setStatus("model referenced (Ctrl+drag to orbit)");
     });
     fileMenu->addAction("Import SVG…", &win, [&win]() {
         QString f = QFileDialog::getOpenFileName(&win, "Import SVG shapes", {}, "SVG (*.svg)");

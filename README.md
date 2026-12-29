@@ -23,11 +23,19 @@ Fast image editor for games. Kit-bashing first, agents first.
   `fonts` / `inspect --fonts` polls requirements + glyphs used. Missing
   font falls back (chain, then bundled DejaVu Sans) and says so. Layout
   (glyphs/advances/baseline) cached, pixels rasterized at zoom.
-- Shape/area nodes: rect/rounded/ellipse/polygon/polyline/path, fill/
-  gradient/stroke, semantic tags (hitbox/spawn/placement/trigger/
-  collision) exporting as data (px + normalized) — ghosted in GUI, not
-  flattened. SVG subset import/export (basic shapes/text, skipped
-  elements reported); no SVG filters/scripts.
+- Shape/area nodes: rect/rounded/ellipse/polygon/polyline/path, paint
+  mode filled/outline/both (fill/gradient + outline colour/width, nothing
+  fancier — styling belongs in the engine/generator), semantic tags
+  (hitbox/spawn/placement/trigger/collision) exporting as data (px +
+  normalized) — ghosted in GUI, not flattened. SVG subset import/export
+  (basic shapes/text, skipped elements/line-styles reported).
+- 3D model nodes (spike): glTF/GLB/OBJ referenced by path+hash, never
+  packed; static meshes, vertex colours, base-colour texture, one light.
+  Ctrl+drag orbits; yaw/pitch/FOV/light in props; missing = magenta
+  placeholder + relink. `models` / `inspect --models` polls status/tris/
+  bounds; `export-model-frames` writes a turntable strip + manifest.
+  Skinning/animation/morphs/extensions reported, static pose rendered.
+  Demo models: `tools/make-models.py` → `assets/models/`.
 - Perspective per node/group: tilt X/Y + distance, or drag corners.
   GPU warp on canvas, CPU warp on export; quad in export manifest.
 - Non-destructive filters, GPU in GUI, CPU for headless export.

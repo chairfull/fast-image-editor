@@ -547,12 +547,19 @@ QJsonObject Node::toJson() const {
         };
         if (!shapePoints.isEmpty()) o["points"] = pts(shapePoints);
         if (!shapeCtrls.isEmpty()) o["ctrls"] = pts(shapeCtrls);
+        o["mode"] = shapeMode;
         o["fill"] = fill;
         if (!fill2.isEmpty()) o["fill2"] = fill2;
-        o["stroke"] = shapeStroke; o["stroke_w"] = shapeStrokeW;
-        o["cap"] = strokeCap; o["join"] = strokeJoin;
-        if (!dash.isEmpty()) o["dash"] = dash;
+        o["outline"] = shapeStroke; o["outline_w"] = shapeStrokeW;
         o["tag"] = semanticTag;
+    } else if (type == "model") {
+        o["model"] = QJsonObject{{"path", modelPath}, {"hash", modelHash}};
+        o["size"] = QJsonArray{modelW, modelH};
+        o["camera"] = QJsonObject{{"yaw", camYaw}, {"pitch", camPitch},
+                                  {"distance", camDist}, {"fov", camFov},
+                                  {"target", QJsonArray{camTargetX, camTargetY, camTargetZ}}};
+        o["light"] = QJsonObject{{"yaw", lightYaw}, {"pitch", lightPitch},
+                                 {"intensity", lightIntensity}, {"ambient", ambient}};
     }
     if (hasPersp) {
         QJsonArray a; for (auto &pt : perspCorners) a.append(QJsonArray{pt.x(), pt.y()});
@@ -644,12 +651,38 @@ Node Node::fromJson(const QJsonObject &o) {
     n.shapeCtrls = readPts(o["ctrls"].toArray());
     n.fill = o["fill"].toString("#3a7bd5");
     n.fill2 = o["fill2"].toString();
-    n.shapeStroke = o["stroke"].toString("#1e1e1e");
-    if (n.type == "shape") n.shapeStrokeW = o["stroke_w"].toDouble(2);
-    n.strokeCap = o["cap"].toString("round");
-    n.strokeJoin = o["join"].toString("round");
-    n.dash = o["dash"].toString();
+    // outline; old manifests used stroke/stroke_w (+cap/join/dash, ignored)
+    n.shapeStroke = o.contains("outline") ? o["outline"].toString("#1e1e1e")
+                                          : o["stroke"].toString("#1e1e1e");
+    if (n.type == "shape")
+        n.shapeStrokeW = o.contains("outline_w") ? o["outline_w"].toDouble(2)
+                                                 : o["stroke_w"].toDouble(2);
+    n.shapeMode = o["mode"].toString();
+    if (!QStringList{"filled", "outline", "both"}.contains(n.shapeMode)) {
+        bool noFill = n.fill.isEmpty() || n.fill == "none";
+        bool noOutline = n.shapeStroke.isEmpty() || n.shapeStroke == "none" ||
+                         n.shapeStrokeW <= 0;
+        n.shapeMode = noFill ? "outline" : noOutline ? "filled" : "both";
+    }
     n.semanticTag = o["tag"].toString("none");
+    {
+        QJsonObject mo = o["model"].toObject();
+        n.modelPath = mo["path"].toString();
+        n.modelHash = mo["hash"].toString();
+        if (n.type == "model") {
+            QJsonArray sz = o["size"].toArray();
+            if (sz.size() == 2) { n.modelW = sz[0].toDouble(320); n.modelH = sz[1].toDouble(240); }
+            QJsonObject cam = o["camera"].toObject();
+            n.camYaw = cam["yaw"].toDouble(-35); n.camPitch = cam["pitch"].toDouble(20);
+            n.camDist = cam["distance"].toDouble(0); n.camFov = cam["fov"].toDouble(40);
+            QJsonArray tg = cam["target"].toArray();
+            if (tg.size() == 3) { n.camTargetX = tg[0].toDouble(); n.camTargetY = tg[1].toDouble(); n.camTargetZ = tg[2].toDouble(); }
+            QJsonObject li = o["light"].toObject();
+            n.lightYaw = li["yaw"].toDouble(-40); n.lightPitch = li["pitch"].toDouble(50);
+            n.lightIntensity = li["intensity"].toDouble(1.0);
+            n.ambient = li["ambient"].toDouble(0.35);
+        }
+    }
     {
         QJsonObject pe = o["perspective"].toObject();
         if (!pe.isEmpty()) {
@@ -743,6 +776,30 @@ QJsonObject Document::manifest() const {
         }
     };
     for (auto &s : symbols) walk(s.nodes);
+    // pollable model references (referenced, never packed)
+    QMap<QString, QJsonObject> models;
+    std::function<void(const QVector<Node> &)> walkModels = [&](const QVector<Node> &ns) {
+        for (auto &n : ns) {
+            if (n.type == "model") {
+                QString key = n.modelPath + "|" + n.modelHash;
+                if (!models.contains(key)) {
+                    QJsonObject mr{{"path", n.modelPath}, {"hash", n.modelHash},
+                                   {"nodes", QJsonArray()}};
+                    models[key] = mr;
+                }
+                QJsonArray names = models[key]["nodes"].toArray();
+                names.append(n.name);
+                models[key]["nodes"] = names;
+            }
+            walkModels(n.children);
+        }
+    };
+    for (auto &s : symbols) walkModels(s.nodes);
+    if (!models.isEmpty()) {
+        QJsonArray ma;
+        for (auto it = models.begin(); it != models.end(); ++it) ma.append(it.value());
+        o["models"] = ma;
+    }
     if (!fonts.isEmpty()) {
         QJsonArray fa;
         for (auto it = fonts.begin(); it != fonts.end(); ++it) {
@@ -1045,6 +1102,7 @@ QRectF nodeLocalBounds(Document &doc, const Node &node) {
     }
     if (node.type == "text") return textLocalBounds(doc, node);
     if (node.type == "shape") return shapeLocalBounds(node);
+    if (node.type == "model") return modelLocalBounds(node);
     if (node.type == "marker") {
         QRectF out;
         for (auto &m : node.markers) {
@@ -2402,8 +2460,9 @@ QImage renderShapeImage(Document &doc, const Node &node, double scale, QPointF *
     p.scale(scale, scale);
     p.translate(-bounds.topLeft());
     QPainterPath path = shapePath(node);
-    bool noFill = node.fill.isEmpty() || node.fill == "none" ||
-                  node.shapeKind == "polyline" || node.shapeKind == "path";
+    bool noFill = node.shapeMode == "outline" || node.fill.isEmpty() ||
+                  node.fill == "none" || node.shapeKind == "polyline" ||
+                  node.shapeKind == "path";
     if (!noFill) {
         if (!node.fill2.isEmpty()) {
             QRectF b = path.boundingRect();
@@ -2415,17 +2474,11 @@ QImage renderShapeImage(Document &doc, const Node &node, double scale, QPointF *
             p.fillPath(path, QColor(node.fill));
         }
     }
-    if (node.shapeStrokeW > 0 && !node.shapeStroke.isEmpty() && node.shapeStroke != "none") {
+    if (node.shapeMode != "filled" && node.shapeStrokeW > 0 &&
+        !node.shapeStroke.isEmpty() && node.shapeStroke != "none") {
         QPen pen(QColor(node.shapeStroke), node.shapeStrokeW);
-        pen.setCapStyle(node.strokeCap == "flat" ? Qt::FlatCap
-                        : node.strokeCap == "square" ? Qt::SquareCap : Qt::RoundCap);
-        pen.setJoinStyle(node.strokeJoin == "miter" ? Qt::MiterJoin
-                         : node.strokeJoin == "bevel" ? Qt::BevelJoin : Qt::RoundJoin);
-        if (!node.dash.isEmpty()) {
-            QVector<qreal> pattern;
-            for (auto &part : node.dash.split(',')) pattern.append(part.toDouble());
-            if (!pattern.isEmpty()) pen.setDashPattern(pattern);
-        }
+        pen.setCapStyle(Qt::RoundCap);
+        pen.setJoinStyle(Qt::RoundJoin);
         p.setPen(pen);
         p.setBrush(Qt::NoBrush);
         p.drawPath(path);
@@ -2637,11 +2690,13 @@ void collectItems(Document &doc, const Symbol &sym, const QTransform &base, doub
                 QVector<DrawItem> sink;
                 collectItems(doc, mtmp, xf, op, choices, frame, depth + 1, sink, markers, imgScale);
             }
-        } else if (node.type == "text" || node.type == "shape") {
+        } else if (node.type == "text" || node.type == "shape" ||
+                   node.type == "model") {
             DrawItem it;
             QPointF off;
             it.img = node.type == "text" ? renderTextImage(doc, node, rs, &off)
-                                         : renderShapeImage(doc, node, rs, &off);
+                     : node.type == "model" ? renderModelImage(doc, node, rs, &off)
+                                            : renderShapeImage(doc, node, rs, &off);
             it.xf = QTransform::fromScale(1.0 / rs, 1.0 / rs) *
                     QTransform::fromTranslate(off.x(), off.y()) * xf;
             it.filters = node.filters;
@@ -3428,7 +3483,8 @@ QJsonObject inspectDocument(const QString &path, QString *err) {
             {"file_bytes", QFileInfo(path).size()},
             {"preview_bytes", scan.preview.size()},
             {"preview_width", preview.width()}, {"preview_height", preview.height()},
-            {"fonts", fontsJson(doc)["fonts"]}};
+            {"fonts", fontsJson(doc)["fonts"]},
+            {"models", modelsJson(doc)["models"]}};
 }
 bool unpackDocument(const QString &path, const QString &outDir, QString *err) {
     Document doc;
@@ -4099,6 +4155,7 @@ bool exportSeparate(Document &doc, const QString &outDir, QString *err, QJsonObj
     manifest["texts"] = data["texts"];
     manifest["shapes"] = data["shapes"];
     manifest["fonts"] = data["fonts"];
+    manifest["models"] = data["models"];
     if (data.contains("perspectives")) manifest["perspectives"] = data["perspectives"];
     QFile mf(outDir + "/manifest.json");
     if (!mf.open(QIODevice::WriteOnly)) { if (err) *err = "cannot write manifest.json"; return false; }
@@ -4174,9 +4231,10 @@ static QJsonObject rectJson(const QRectF &r) {
     return {{"x", r.x()}, {"y", r.y()}, {"w", r.width()}, {"h", r.height()}};
 }
 QJsonObject exportDataJson(Document &doc, bool outlineText) {
-    QJsonArray texts, shapes, persps;
+    QJsonArray texts, shapes, persps, models;
     const Symbol *root = doc.root();
-    if (!root) return {{"texts", texts}, {"shapes", shapes}, {"fonts", QJsonArray()}};
+    if (!root) return {{"texts", texts}, {"shapes", shapes}, {"fonts", QJsonArray()},
+                       {"models", models}};
     std::function<void(const Symbol &, const QTransform &,
                        const QMap<QString, QString> &, int, int)> walk =
         [&](const Symbol &sym, const QTransform &acc,
@@ -4278,8 +4336,9 @@ QJsonObject exportDataJson(Document &doc, bool outlineText) {
                     {"points", ptsJson(pts, nodeXf)},
                     {"points_normalized", ptsJson(pts, nodeXf, doc.w, doc.h)},
                     {"bounds", rectJson(poly.boundingRect())},
-                    {"fill", node.fill}, {"stroke", node.shapeStroke},
-                    {"stroke_w", node.shapeStrokeW}, {"export", node.exportMode}};
+                    {"mode", node.shapeMode}, {"fill", node.fill},
+                    {"outline", node.shapeStroke},
+                    {"outline_w", node.shapeStrokeW}, {"export", node.exportMode}};
                 if (!node.fill2.isEmpty()) entry["fill2"] = node.fill2;
                 if (node.shapeKind == "rounded") entry["radius"] = node.cornerRadius;
                 if (!node.shapeCtrls.isEmpty())
@@ -4290,6 +4349,48 @@ QJsonObject exportDataJson(Document &doc, bool outlineText) {
                         {"tilt_x", node.tiltX}, {"tilt_y", node.tiltY},
                         {"distance", node.perspDist}};
                 shapes.append(entry);
+            } else if (node.type == "model") {
+                ModelInfo mi = modelInfo(doc, node);
+                QRectF lb = modelLocalBounds(node);
+                QVector<QPointF> corners = {lb.topLeft(), lb.topRight(),
+                                            lb.bottomRight(), lb.bottomLeft()};
+                QPolygonF poly;
+                for (auto &c : corners) poly.append(nodeXf.map(c));
+                QJsonObject entry{
+                    {"name", node.name},
+                    {"model", QJsonObject{{"path", node.modelPath},
+                                          {"hash", node.modelHash},
+                                          {"status", mi.status},
+                                          {"format", mi.format},
+                                          {"missing", mi.missing},
+                                          {"hash_mismatch", mi.hashMismatch}}},
+                    {"camera", QJsonObject{{"yaw", node.camYaw},
+                                           {"pitch", node.camPitch},
+                                           {"distance", node.camDist},
+                                           {"fov", node.camFov},
+                                           {"target", QJsonArray{node.camTargetX,
+                                                                 node.camTargetY,
+                                                                 node.camTargetZ}}}},
+                    {"light", QJsonObject{{"yaw", node.lightYaw},
+                                          {"pitch", node.lightPitch},
+                                          {"intensity", node.lightIntensity},
+                                          {"ambient", node.ambient}}},
+                    {"size", QJsonArray{node.modelW, node.modelH}},
+                    {"bounds", rectJson(poly.boundingRect())},
+                    {"corners", ptsJson(corners, nodeXf)},
+                    {"triangles", mi.triCount}, {"vertices", mi.vertexCount},
+                    {"bounds3d", QJsonObject{
+                        {"min", QJsonArray{mi.boundsMin.x(), mi.boundsMin.y(), mi.boundsMin.z()}},
+                        {"max", QJsonArray{mi.boundsMax.x(), mi.boundsMax.y(), mi.boundsMax.z()}}}},
+                    {"export", node.exportMode}};
+                if (!mi.unsupported.isEmpty())
+                    entry["unsupported"] = QJsonArray::fromStringList(mi.unsupported);
+                if (node.hasPersp)
+                    entry["perspective"] = QJsonObject{
+                        {"corners", ptsJson(node.perspCorners, xf)},
+                        {"tilt_x", node.tiltX}, {"tilt_y", node.tiltY},
+                        {"distance", node.perspDist}};
+                models.append(entry);
             } else if (node.type == "group") {
                 Symbol tmp; tmp.w = sym.w; tmp.h = sym.h; tmp.nodes = node.children;
                 tmp.variantGroups = sym.variantGroups;
@@ -4305,7 +4406,7 @@ QJsonObject exportDataJson(Document &doc, bool outlineText) {
     };
     walk(*root, QTransform(), {}, -1, 0);
     QJsonObject out{{"texts", texts}, {"shapes", shapes},
-                    {"fonts", fontsJson(doc)["fonts"]}};
+                    {"fonts", fontsJson(doc)["fonts"]}, {"models", models}};
     if (!persps.isEmpty()) out["perspectives"] = persps;
     return out;
 }
@@ -4329,12 +4430,14 @@ bool exportSvg(Document &doc, const QString &outPath, bool outlineText, QString 
         }
         QString kind = sh["kind"].toString();
         QString tag = (kind == "polyline" || kind == "path") ? "polyline" : "polygon";
+        QString mode = sh["mode"].toString("both");
         svg += QString("<%1 points=\"%2\" fill=\"%3\" stroke=\"%4\" stroke-width=\"%5\" "
                        "data-tag=\"%6\" data-name=\"%7\"/>\n")
                    .arg(tag, pts.trimmed(),
-                        sh["fill"].toString() == "none" ? "none" : sh["fill"].toString(),
-                        sh["stroke"].toString())
-                   .arg(sh["stroke_w"].toDouble())
+                        mode == "outline" || sh["fill"].toString() == "none"
+                            ? "none" : sh["fill"].toString(),
+                        mode == "filled" ? "none" : sh["outline"].toString())
+                   .arg(sh["outline_w"].toDouble())
                    .arg(xmlEscape(sh["tag"].toString()), xmlEscape(sh["name"].toString()));
     }
     for (auto v : data["texts"].toArray()) {
@@ -4418,7 +4521,7 @@ bool importSvg(Document &doc, Symbol &sym, const QString &path, QString *err,
     QString curGradient;
     QStringList skipped;
     int added = 0;
-    auto applyPaint = [](Node &n, const QMap<QString, QString> &a,
+    auto applyPaint = [&skipped](Node &n, const QMap<QString, QString> &a,
                          const QMap<QString, QPair<QString, QString>> &grads) {
         QString fill = a.value("fill", "#000000");
         if (fill.startsWith("url(#")) {
@@ -4428,6 +4531,13 @@ bool importSvg(Document &doc, Symbol &sym, const QString &path, QString *err,
         } else n.fill = fill;
         n.shapeStroke = a.value("stroke", "none");
         n.shapeStrokeW = a.value("stroke-width", "1").toDouble();
+        bool noFill = n.fill.isEmpty() || n.fill == "none";
+        bool noOutline = n.shapeStroke.isEmpty() || n.shapeStroke == "none" ||
+                         n.shapeStrokeW <= 0;
+        n.shapeMode = noFill ? "outline" : noOutline ? "filled" : "both";
+        // line styles are dropped: shapes are filled/outline/both only
+        for (auto &attr : {"stroke-dasharray", "stroke-linecap", "stroke-linejoin"})
+            if (a.contains(attr) && !skipped.contains(attr)) skipped.append(attr);
         if (a.contains("data-tag")) n.semanticTag = a["data-tag"];
         if (n.semanticTag != "none") n.exportMode = "data";
     };

@@ -10,6 +10,7 @@
 #include <QPair>
 #include <QPainter>
 #include <QFont>
+#include <QVector3D>
 
 namespace pp {
 
@@ -67,7 +68,7 @@ struct Island {
     static Island fromJson(const QJsonObject &o);
 };
 struct Node {
-    QString id, name, type = "raster"; // raster|group|instance|stamp|marker|text|shape
+    QString id, name, type = "raster"; // raster|group|instance|stamp|marker|text|shape|model
     bool visible = true;
     double opacity = 1.0;
     QString blend = "normal";
@@ -117,11 +118,17 @@ struct Node {
     QVector<QPointF> shapePoints; // polygon/polyline/path anchors, local coords
     QVector<QPointF> shapeCtrls; // path cubic controls, 2 per segment
     double shapeW = 100, shapeH = 100, cornerRadius = 12;
+    QString shapeMode = "both"; // filled|outline|both (nothing fancier)
     QString fill = "#3a7bd5", fill2; // fill2 set = linear gradient fill->fill2
-    QString shapeStroke = "#1e1e1e";
-    double shapeStrokeW = 2;
-    QString strokeCap = "round", strokeJoin = "round", dash; // dash "6,4"
+    QString shapeStroke = "#1e1e1e"; // outline colour
+    double shapeStrokeW = 2; // outline width
     QString semanticTag = "none"; // none|hitbox|spawn|placement|trigger|collision|custom
+    // model (referenced glTF/OBJ, never packed; static meshes only)
+    QString modelPath, modelHash; // path hint, relative to doc when possible
+    double modelW = 320, modelH = 240;
+    double camYaw = -35, camPitch = 20, camDist = 0; // dist 0 = fit
+    double camFov = 40, camTargetX = 0, camTargetY = 0, camTargetZ = 0;
+    double lightYaw = -40, lightPitch = 50, lightIntensity = 1.0, ambient = 0.35;
     // perspective quad (no scene camera): corners in node-local coords,
     // authoritative; tilt params regenerate them from local bounds.
     bool hasPersp = false;
@@ -174,6 +181,7 @@ struct Document {
     TileStore tiles;
     BlobStore blobs;
     QHash<QString, QImage> sourceCache; // decoded source images by blob/path key
+    QHash<QString, QImage> modelRenderCache; // (hash,camera,light,size) -> render
     QString sourceDefault = "embed"; // embed|linked (import default)
     QString storageDefault = "lossless"; // lossless|photo95|photo90
     QString filePath;
@@ -316,6 +324,26 @@ bool setPerspective(Document &doc, Node &node, double tiltX, double tiltY, doubl
 bool setPerspectiveCorners(Node &node, const QVector<QPointF> &corners, QString *err);
 void clearPerspective(Node &node);
 QJsonObject fontsJson(Document &doc); // pollable: required + resolved/missing + glyphs
+// 3D model reference (static glTF/GLB/OBJ; file never packed)
+struct ModelInfo {
+    bool ok = false, missing = false, hashMismatch = false;
+    QString status; // ok|missing|hash-mismatch|error
+    QString format, resolvedPath, error;
+    int triCount = 0, vertexCount = 0;
+    QVector3D boundsMin, boundsMax;
+    QStringList unsupported; // skinning, morphs, extensions, ...
+};
+QString resolveModelPath(const Document &doc, const Node &node);
+ModelInfo modelInfo(Document &doc, const Node &node); // parse only, no render
+QJsonObject modelsJson(Document &doc); // pollable: ref/status/tris/bounds
+Node makeModelNode(Document &doc, const QString &path, const QString &name, QString *err);
+bool relinkModel(Document &doc, Node &node, const QString &path, QString *err);
+QRectF modelLocalBounds(const Node &node);
+QImage renderModelImage(Document &doc, const Node &node, double scale,
+                        QPointF *offsetOut = nullptr);
+bool exportModelFrames(Document &doc, const Node &node, int frames,
+                       const QString &outPath, QString *err,
+                       QJsonObject *manifestOut = nullptr);
 QJsonObject exportDataJson(Document &doc, bool outlineText = false); // texts/shapes/fonts
 bool importSvg(Document &doc, Symbol &sym, const QString &path, QString *err,
                QJsonObject *report = nullptr);

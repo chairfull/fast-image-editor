@@ -108,10 +108,20 @@ insert and load, cycle path reported. Render depth cap 16.
   (`$PHOTON_PAINT_FONT_DIR` or `~/.local/share/photon-paint/fonts`) →
   system → fallback chain → bundled DejaVu Sans. Outline paths are an
   explicit export opt-in only (`export-separate --outline-text`).
-- Shape node: `shape` kind, `size`/`points`/`ctrls`, fill (+`fill2`
-  gradient), stroke/cap/join/dash, semantic `tag`. Tagged areas default
-  to `export:data`: in the export manifest (`shapes[]`, px + normalized
-  points), ghosted in GUI, absent from flattened pixels.
+- Shape node: `shape` kind, `size`/`points`/`ctrls`, `mode`
+  (filled|outline|both), fill (+`fill2` gradient), `outline`/`outline_w`,
+  semantic `tag`. Old `stroke`/`stroke_w` manifests load (cap/join/dash
+  ignored, plain outline). Tagged areas default to `export:data`: in the
+  export manifest (`shapes[]`, px + normalized points), ghosted in GUI,
+  absent from flattened pixels.
+- Model node: `model{path,hash}` (relative to doc when possible; the file
+  is **never packed**), `size[w,h]`, `camera{yaw,pitch,distance(0=fit),
+  fov,target[3]}`, `light{yaw,pitch,intensity,ambient}`. Static
+  glTF/GLB/OBJ (+MTL, base-colour texture referenced beside the model).
+  Manifest top-level `models[]` is pollable (`models`, `inspect --models`
+  add status ok/missing/hash-mismatch/error, triangles, bounds3d,
+  unsupported features). Renders to an image (cached by
+  hash/camera/light/size), then the normal 2D pipeline applies.
 - Perspective: `perspective{corners[4] (node-local, TL TR BR BL),
   tilt_x, tilt_y, distance}` on any visual node/group/instance. Corners
   authoritative; tilt regenerates them from local bounds. No scene
@@ -121,7 +131,7 @@ insert and load, cycle path reported. Render depth cap 16.
 - Flatten: PNG/WebP.
 - Separate: trimmed PNG per unit + `manifest.json` (trim, origin offset,
   markers in unit coords, variant groups, clips, stamps, texts, shapes,
-  fonts, perspectives). Separate node =
+  fonts, models, perspectives). Separate node =
   whole subtree one unit; flatten merges into the parent unit; inherit
   group recurses so separate children still split out; omit/data no image.
   A variant-assigned unit renders with its own option selected.

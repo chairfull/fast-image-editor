@@ -104,3 +104,11 @@ Slice 5 text/shapes/perspective (VM, median 5): demo doc 960×600 (gradient
 shape, perspective board + text sign, hitbox polygon, spawn ellipse,
 caption) = **11,510 bytes** .ppaint; export PNG 124 ms, `fonts` poll
 58 ms, `inspect` 62 ms (process startup included).
+
+Slice 6 shapes + 3D model reference (VM, median 5 unless noted): doc with
+house.glb (76 tris) + textured cube.obj referenced = **8,093 bytes**;
+`models` poll 21 ms, inspect 27 ms, export PNG (both models) 140 ms
+(process startup included). In-process (`bench-edit`, median 3): house
+first render 420x340 12.6 ms (mesh parse cached), cached render 0.03 ms,
+turntable 8 frames 214 ms (mostly PNG encode of the 3360x340 strip).
+Software rasterizer; no GPU model path yet.

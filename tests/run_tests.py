@@ -515,7 +515,7 @@ out = jrun("set-text", tdoc, "--layer", "sign", "--text", "OPEN LATE")
 check("text layout deterministic", out["layout"] == layout1)
 jrun("add-shape", tdoc, "--name", "hit", "--kind", "polygon",
      "--points", "90,70;490,70;490,170;90,170", "--tag", "hitbox",
-     "--fill", "none", "--stroke", "#ffcc00")
+     "--fill", "none", "--outline", "#ffcc00")
 out = jrun("set-perspective", tdoc, "--layer", "sign", "--tilt-y", "-25")
 check("perspective corners", out["perspective"] and len(out["corners"]) == 4)
 check("text/shape doc tiny", os.path.getsize(tdoc) < 20000)
@@ -569,7 +569,7 @@ pdoc = f"{ROOT}/persp.ppaint"
 jrun("create", pdoc, "--size", "400x300")
 jrun("add-shape", pdoc, "--name", "quad", "--kind", "rect", "--x", "100",
      "--y", "100", "--w", "200", "--h", "100", "--fill", "#ff0000",
-     "--stroke", "none", "--stroke-w", "0")
+     "--mode", "filled")
 out = jrun("set-perspective", pdoc, "--layer", "quad", "--tilt-y", "40")
 corners = out["corners"]  # local coords; node at 100,100
 cx = 100 + sum(c[0] for c in corners) / 4
@@ -642,6 +642,180 @@ man = jrun("export-separate", tdoc, f"{ROOT}/text-sep2")
 check("no outline by default", "outline" not in man["texts"][0])
 man = jrun("export-separate", tdoc, f"{ROOT}/text-sep3", "--outline-text")
 check("outline opt-in", len(man["texts"][0]["outline"]) > 0)
+
+
+# ---- slice 6: shape modes + 3D model reference ----
+sdoc6 = f"{ROOT}/shapes6.ppaint"
+jrun("create", sdoc6, "--size", "400x300")
+out = jrun("add-shape", sdoc6, "--name", "filled", "--kind", "rect", "--x", "10",
+           "--y", "10", "--w", "100", "--h", "80", "--mode", "filled",
+           "--fill", "#ff0000", "--outline", "#00ff00", "--outline-w", "10")
+check("shape mode filled", out["mode"] == "filled")
+jrun("add-shape", sdoc6, "--name", "outline", "--kind", "rect", "--x", "150",
+     "--y", "10", "--w", "100", "--h", "80", "--mode", "outline",
+     "--fill", "#ff0000", "--outline", "#0000ff", "--outline-w", "6")
+jrun("add-shape", sdoc6, "--name", "both", "--kind", "polygon",
+     "--points", "10,150;110,150;60,240", "--mode", "both",
+     "--fill", "#ffff00", "--outline", "#ff00ff", "--outline-w", "4")
+jrun("export", sdoc6, f"{ROOT}/shapes6.png")
+im = Image.open(f"{ROOT}/shapes6.png").convert("RGBA")
+check("filled centre, no outline", im.getpixel((60, 50))[0] > 200
+      and im.getpixel((11, 50))[1] < 80)
+check("outline edge, hollow centre", im.getpixel((200, 50))[3] == 0
+      and im.getpixel((151, 50))[2] > 200)
+check("both fill+outline", im.getpixel((60, 190))[0] > 200
+      and sum(1 for p in im.getdata() if p[0] > 200 and p[2] > 200 and p[1] < 80) > 20)
+man = jrun("export-separate", sdoc6, f"{ROOT}/shapes6-sep")
+modes = {sh["name"]: sh["mode"] for sh in man["shapes"]}
+check("shape modes export", modes == {"filled": "filled", "outline": "outline",
+                                      "both": "both"}
+      and man["shapes"][0]["outline"] == "#00ff00"
+      and man["shapes"][0]["outline_w"] == 10)
+r = run("add-shape", sdoc6, "--mode", "dashed", expect=1)
+check("bad shape mode refused", "bad --mode" in r.stderr)
+# old manifest (stroke/cap/join/dash) loads, renders plain outline
+import struct as _st, zlib as _zl
+jrun("unpack", sdoc6, f"{ROOT}/shapes6-unpack")
+old_man = json.load(open(f"{ROOT}/shapes6-unpack/manifest.json"))
+for sym in old_man["symbols"]:
+    for node in sym["nodes"]:
+        if node.get("name") == "outline":
+            node.pop("mode", None)
+            node["fill"] = "none"
+            node["stroke"] = node.pop("outline")
+            node["stroke_w"] = node.pop("outline_w")
+            node["cap"] = "square"; node["join"] = "miter"; node["dash"] = "6,4"
+payload = json.dumps(old_man).encode()
+with open(sdoc6, "ab") as f:
+    f.write(b"MANI" + _st.pack("<I", len(payload)) + payload
+            + _st.pack("<I", _zl.crc32(payload) & 0xFFFFFFFF))
+man = jrun("export-separate", sdoc6, f"{ROOT}/shapes6-sep2")
+old_shape = [sh for sh in man["shapes"] if sh["name"] == "outline"][0]
+check("old dash manifest loads as outline", old_shape["mode"] == "outline"
+      and old_shape["outline"] == "#0000ff")
+jrun("export", sdoc6, f"{ROOT}/shapes6-old.png")
+im = Image.open(f"{ROOT}/shapes6-old.png").convert("RGBA")
+check("old dash renders solid", im.getpixel((200, 11))[2] > 200
+      and im.getpixel((170, 11))[2] > 200)
+# SVG dash dropped + reported, stroke -> outline mode
+svg6 = f"{ROOT}/dash.svg"
+open(svg6, "w").write(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100">'
+    '<rect x="10" y="10" width="80" height="50" fill="none" stroke="#123456"'
+    ' stroke-width="3" stroke-dasharray="6,4" stroke-linecap="square"/></svg>')
+jrun("create", f"{ROOT}/svg6.ppaint", "--size", "200x100")
+out = jrun("import-svg", f"{ROOT}/svg6.ppaint", svg6)
+check("svg dash dropped+reported", "stroke-dasharray" in out["skipped"]
+      and "stroke-linecap" in out["skipped"])
+man = jrun("export-separate", f"{ROOT}/svg6.ppaint", f"{ROOT}/svg6-sep")
+check("svg stroke maps to outline", man["shapes"][0]["mode"] == "outline"
+      and man["shapes"][0]["outline"] == "#123456")
+
+# 3D models: generated assets, referenced never packed
+mdir = f"{ROOT}/models"
+subprocess.run([sys.executable, os.path.join(os.path.dirname(
+    os.path.abspath(__file__)), "..", "tools", "make-models.py"), mdir],
+    check=True, capture_output=True)
+mdoc = f"{mdir}/scene.ppaint"
+jrun("create", mdoc, "--size", "960x600")
+out = jrun("add-model", mdoc, f"{mdir}/house.glb", "--name", "house",
+           "--x", "80", "--y", "120", "--w", "420", "--h", "340")
+check("glb loads", out["model_status"] == "ok" and out["format"] == "glb"
+      and out["triangles"] == 76 and out["model_path"] == "house.glb")
+check("glb bounds", abs(out["bounds3d"]["max"][1] - 2.35) < 0.01)
+out = jrun("add-model", mdoc, f"{mdir}/cube.obj", "--name", "cube",
+           "--x", "560", "--y", "140", "--w", "300", "--h", "300")
+check("obj loads", out["model_status"] == "ok" and out["format"] == "obj"
+      and out["triangles"] == 12)
+check("model doc tiny (not packed)", os.path.getsize(mdoc) < 20000)
+models = jrun("models", mdoc)["models"]
+check("models poll", len(models) == 2
+      and all(m["status"] == "ok" and len(m["hash"]) == 64 for m in models))
+check("inspect --models",
+      len(jrun("inspect", mdoc, "--models")["models"]) == 2)
+jrun("export", mdoc, f"{ROOT}/models.png")
+im = Image.open(f"{ROOT}/models.png").convert("RGBA")
+check("models render", sum(1 for p in im.getdata() if p[3] > 10) > 20000
+      and im.getpixel((710, 290))[0] > 100)
+# camera yaw changes render
+jrun("set-model", mdoc, "--layer", "cube", "--yaw", "120")
+jrun("export", mdoc, f"{ROOT}/models-yaw.png")
+im2 = Image.open(f"{ROOT}/models-yaw.png").convert("RGBA")
+diff = sum(1 for a, b in zip(im.getdata(), im2.getdata()) if a != b)
+check("camera yaw changes render", diff > 1000)
+jrun("set-model", mdoc, "--layer", "cube", "--yaw", "-35")
+# turntable strip + manifest, frames differ
+out = jrun("export-model-frames", mdoc, "--layer", "house", "--frames", "8",
+           f"{ROOT}/house-turn.png")
+strip = Image.open(f"{ROOT}/house-turn.png").convert("RGBA")
+check("turntable strip", strip.size == (420 * 8, 340)
+      and len(out["frames"]) == 8 and out["frames"][1]["yaw"] == 10.0
+      and os.path.exists(f"{ROOT}/house-turn.png.json"))
+f0 = list(strip.crop((0, 0, 420, 340)).getdata())
+f2 = list(strip.crop((840, 0, 1260, 340)).getdata())
+check("turntable frames differ", sum(1 for a, b in zip(f0, f2) if a != b) > 1000)
+# export-separate manifest models[]
+man = jrun("export-separate", mdoc, f"{ROOT}/models-sep")
+check("models export manifest", len(man["models"]) == 2
+      and man["models"][0]["camera"]["fov"] == 40
+      and man["models"][0]["triangles"] > 0
+      and man["models"][0]["model"]["status"] == "ok")
+# model inside symbol/instance + perspective compose
+jrun("convert-to-symbol", mdoc, "--layers", "cube", "--name", "cubeSym")
+jrun("add-instance", mdoc, "--symbol", "cubeSym", "--name", "cube2",
+     "--x", "60", "--y", "40")
+jrun("set-perspective", mdoc, "--layer", "house", "--tilt-y", "15")
+jrun("export", mdoc, f"{ROOT}/models-inst.png")
+im = Image.open(f"{ROOT}/models-inst.png").convert("RGBA")
+check("model in instance + perspective renders",
+      sum(1 for p in im.getdata() if p[3] > 10) > 20000)
+# missing model: placeholder + labelled, relink fixes
+os.rename(f"{mdir}/house.glb", f"{mdir}/house.glb.away")
+models = jrun("models", mdoc)["models"]
+house_m = [m for m in models if m["path"] == "house.glb"][0]
+check("missing model labelled", house_m["status"] == "missing"
+      and house_m["missing"] is True)
+jrun("export", mdoc, f"{ROOT}/models-missing.png")
+im = Image.open(f"{ROOT}/models-missing.png").convert("RGBA")
+check("missing model magenta placeholder",
+      sum(1 for p in im.getdata() if p[0] > 200 and p[1] < 80 and p[2] > 200) > 500)
+os.rename(f"{mdir}/house.glb.away", f"{mdir}/house.glb")
+out = jrun("relink", mdoc, "--layer", "house", f"{mdir}/house.glb")
+check("model relink", out["model_status"] == "ok")
+# hash mismatch labelled (file changed since reference)
+with open(f"{mdir}/cube.obj", "a") as f:
+    f.write("# touched\n")
+models = jrun("models", mdoc)["models"]
+cube_m = [m for m in models if m["path"] == "cube.obj"][0]
+check("model hash mismatch labelled", cube_m["status"] == "hash-mismatch"
+      and cube_m["hash_mismatch"] is True)
+# unsupported features reported, static pose renders
+gltf_bad = f"{mdir}/anim.gltf"
+json.dump({"asset": {"version": "2.0"}, "scene": 0,
+           "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0, "skin": 0}],
+           "skins": [{"joints": [0]}],
+           "animations": [{"channels": [], "samplers": []}],
+           "extensionsUsed": ["KHR_draco_mesh_compression"],
+           "meshes": [{"primitives": [{"attributes": {"POSITION": 0},
+                                       "indices": 1}]}],
+           "buffers": [{"uri": "data:application/octet-stream;base64,"
+                        + __import__("base64").b64encode(
+                            struct.pack("<9f3H", 0,0,0, 1,0,0, 0,1,0,
+                                        0,1,2)).decode(),
+                        "byteLength": 42}],
+           "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                           {"buffer": 0, "byteOffset": 36, "byteLength": 6}],
+           "accessors": [
+               {"bufferView": 0, "componentType": 5126, "count": 3,
+                "type": "VEC3", "min": [0,0,0], "max": [1,1,0]},
+               {"bufferView": 1, "componentType": 5123, "count": 3,
+                "type": "SCALAR"}]},
+          open(gltf_bad, "w"))
+out = jrun("add-model", mdoc, gltf_bad, "--name", "anim", "--x", "0", "--y", "0")
+check("gltf unsupported reported", out["model_status"] == "ok"
+      and any("animation" in u for u in out["unsupported"])
+      and any("skinning" in u for u in out["unsupported"])
+      and any("KHR_draco" in u for u in out["unsupported"]))
 
 
 print(f"{PASS} PASS")

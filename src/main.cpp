@@ -130,6 +130,41 @@ static int benchEdit(const QString &path) {
         QFile::remove(fullPath);
     }
     QFile::remove(incPath);
+    // model render: first (parse+rasterize) vs cached, if a model node exists
+    {
+        Node *model = nullptr;
+        std::function<void(QVector<Node> &)> findModel = [&](QVector<Node> &ns) {
+            for (auto &n : ns) {
+                if (!model && n.type == "model") model = &n;
+                findModel(n.children);
+            }
+        };
+        for (auto &s : doc.symbols) findModel(s.nodes);
+        if (model) {
+            doc.modelRenderCache.clear();
+            t.restart();
+            QImage first = renderModelImage(doc, *model, 1.0);
+            out["model_first_render_ms"] = double(t.nsecsElapsed()) / 1e6;
+            t.restart();
+            int runs = 20;
+            for (int i = 0; i < runs; i++) {
+                QImage r = renderModelImage(doc, *model, 1.0);
+                Q_UNUSED(r);
+            }
+            out["model_cached_render_ms"] = double(t.nsecsElapsed()) / 1e6 / runs;
+            ModelInfo mi = modelInfo(doc, *model);
+            out["model_triangles"] = mi.triCount;
+            out["model_size"] = QJsonArray{int(model->modelW), int(model->modelH)};
+            t.restart();
+            QString e;
+            exportModelFrames(doc, *model, 8,
+                              path + ".bench-turn.png", &e);
+            out["model_turntable8_ms"] = double(t.nsecsElapsed()) / 1e6;
+            QFile::remove(path + ".bench-turn.png");
+            QFile::remove(path + ".bench-turn.png.json");
+            Q_UNUSED(first);
+        }
+    }
     out["width"] = doc.w; out["height"] = doc.h;
     out["layers"] = root ? int(root->nodes.size()) : 0;
     printJson(out);
@@ -155,6 +190,7 @@ int main(int argc, char **argv) {
                            "export-symbol", "delete-marker", "set-instance",
                            "stamp-place", "layers", "add-text", "set-text", "add-shape", "set-shape",
                            "set-perspective", "fonts", "import-svg", "export-svg",
+                           "add-model", "set-model", "models", "export-model-frames",
                            "help", "--help"};
     bool isCli = cliCmds.contains(cmd);
     if (isCli && qEnvironmentVariableIsEmpty("DISPLAY"))
@@ -222,9 +258,14 @@ int main(int argc, char **argv) {
                "   --box-w --anchor tl|tc|tr|ml|mc|mr|bl|bc|br --fallbacks a,b --x --y --into SYM]\n"
                " set-text DOC --layer L [same opts] | fonts DOC | inspect DOC --fonts\n"
                " add-shape DOC --kind rect|rounded|ellipse|polygon|polyline|path [--points x,y;...\n"
-               "   --ctrls x,y;... --w --h --radius --fill --fill2 --stroke --stroke-w --cap --join\n"
-               "   --dash 6,4 --tag none|hitbox|spawn|placement|trigger|collision|custom --x --y]\n"
+               "   --ctrls x,y;... --w --h --radius --mode filled|outline|both --fill --fill2\n"
+               "   --outline --outline-w --tag none|hitbox|spawn|placement|trigger|collision --x --y]\n"
                " set-shape DOC --layer L [same opts]\n"
+               " add-model DOC model.obj|model.gltf|model.glb [--name N --x --y --w --h --into SYM\n"
+               "   --yaw --pitch --distance N(0=fit) --fov --target x,y,z --light-yaw --light-pitch\n"
+               "   --light-intensity --ambient] (referenced, never packed)\n"
+               " set-model DOC --layer L [same opts] | models DOC | inspect DOC --models\n"
+               " export-model-frames DOC --layer L --frames N out.png (turntable strip + .json)\n"
                " set-perspective DOC --layer L [--tilt-x DEG --tilt-y DEG --distance N |\n"
                "   --corners x,y;x,y;x,y;x,y | --reset]\n"
                " import-svg DOC file.svg [--into SYM] | export-svg DOC out.svg [--outline-text]\n"
@@ -250,6 +291,7 @@ int main(int argc, char **argv) {
         QJsonObject o = inspectDocument(path, &err);
         if (o.isEmpty()) return fail(err);
         if (a.has("fonts")) printJson({{"fonts", o["fonts"]}});
+        else if (a.has("models")) printJson({{"models", o["models"]}});
         else printJson(o);
         return 0;
     }
@@ -694,7 +736,16 @@ int main(int argc, char **argv) {
     }
     if (cmd == "relink") {
         Node *n = nodeArg(doc, a);
-        if (!n || a.pos.size() < 2) return fail("relink DOC --layer L img");
+        if (!n || a.pos.size() < 2) return fail("relink DOC --layer L img|model");
+        if (n->type == "model") {
+            if (!relinkModel(doc, *n, a.pos[1], &err)) return fail(err);
+            ModelInfo mi = modelInfo(doc, *n);
+            if (!saveOrFail(doc, path)) return 1;
+            printJson({{"layer", n->name}, {"type", "model"},
+                       {"model_path", n->modelPath}, {"model_status", mi.status},
+                       {"triangles", mi.triCount}});
+            return 0;
+        }
         int deltaBefore = int(n->deltaTiles.size());
         if (!relinkLayer(doc, *n, a.pos[1], &err, a.has("reset-delta")))
             return fail(err);
@@ -870,6 +921,83 @@ int main(int argc, char **argv) {
         printJson(fontsJson(doc));
         return 0;
     }
+    if (cmd == "models") {
+        printJson(modelsJson(doc));
+        return 0;
+    }
+    if (cmd == "add-model" || cmd == "set-model") {
+        Symbol *sym = targetSymbol(doc, a);
+        if (!sym) return fail("no such symbol: " + a.get("into"));
+        Node *n = nullptr;
+        Node fresh;
+        if (cmd == "add-model") {
+            if (a.pos.size() < 2)
+                return fail("add-model DOC model.obj|model.gltf|model.glb");
+            fresh = makeModelNode(doc, a.pos[1], a.get("name"), &err);
+            if (!err.isEmpty()) return fail(err);
+            fresh.x = a.get("x", "0").toDouble();
+            fresh.y = a.get("y", "0").toDouble();
+            n = &fresh;
+        } else {
+            n = nodeArg(doc, a);
+            if (!n || n->type != "model") return fail("select a model layer");
+            if (a.has("x")) n->x = a.get("x").toDouble();
+            if (a.has("y")) n->y = a.get("y").toDouble();
+            if (a.has("name")) n->name = a.get("name");
+            if (a.pos.size() >= 2) { // relink to a new model file
+                if (!relinkModel(doc, *n, a.pos[1], &err)) return fail(err);
+            }
+        }
+        if (a.has("w")) n->modelW = a.get("w").toDouble();
+        if (a.has("h")) n->modelH = a.get("h").toDouble();
+        if (a.has("yaw")) n->camYaw = a.get("yaw").toDouble();
+        if (a.has("pitch")) n->camPitch = a.get("pitch").toDouble();
+        if (a.has("distance")) n->camDist = a.get("distance").toDouble();
+        if (a.has("fov")) n->camFov = a.get("fov").toDouble();
+        if (a.has("target")) {
+            auto parts = a.get("target").split(',');
+            if (parts.size() == 3) {
+                n->camTargetX = parts[0].toDouble();
+                n->camTargetY = parts[1].toDouble();
+                n->camTargetZ = parts[2].toDouble();
+            }
+        }
+        if (a.has("light-yaw")) n->lightYaw = a.get("light-yaw").toDouble();
+        if (a.has("light-pitch")) n->lightPitch = a.get("light-pitch").toDouble();
+        if (a.has("light-intensity"))
+            n->lightIntensity = a.get("light-intensity").toDouble();
+        if (a.has("ambient")) n->ambient = a.get("ambient").toDouble();
+        if (a.has("export")) n->exportMode = a.get("export");
+        ModelInfo mi = modelInfo(doc, *n);
+        QJsonObject out{{"layer", n->name}, {"type", "model"},
+                        {"model_path", n->modelPath}, {"model_hash", n->modelHash},
+                        {"model_status", mi.status}, {"format", mi.format},
+                        {"triangles", mi.triCount}, {"vertices", mi.vertexCount},
+                        {"bounds3d", QJsonObject{
+                            {"min", QJsonArray{mi.boundsMin.x(), mi.boundsMin.y(), mi.boundsMin.z()}},
+                            {"max", QJsonArray{mi.boundsMax.x(), mi.boundsMax.y(), mi.boundsMax.z()}}}},
+                        {"camera", QJsonObject{{"yaw", n->camYaw}, {"pitch", n->camPitch},
+                                               {"distance", n->camDist}, {"fov", n->camFov}}},
+                        {"unsupported", QJsonArray::fromStringList(mi.unsupported)}};
+        if (cmd == "add-model") sym->nodes.append(fresh);
+        if (!saveOrFail(doc, path)) return 1;
+        out["file_bytes"] = QFileInfo(path).size();
+        printJson(out);
+        return 0;
+    }
+    if (cmd == "export-model-frames") {
+        Node *n = nodeArg(doc, a);
+        if (!n || n->type != "model" || a.pos.size() < 2)
+            return fail("export-model-frames DOC --layer L --frames N out.png");
+        QJsonObject manifest;
+        int frames = a.get("frames", "8").toInt();
+        if (!exportModelFrames(doc, *n, frames, a.pos[1], &err, &manifest))
+            return fail(err);
+        manifest["exported"] = a.pos[1];
+        manifest["bytes"] = QFileInfo(a.pos[1]).size();
+        printJson(manifest);
+        return 0;
+    }
     if (cmd == "add-text" || cmd == "set-text") {
         Symbol *sym = targetSymbol(doc, a);
         if (!sym) return fail("no such symbol: " + a.get("into"));
@@ -971,14 +1099,16 @@ int main(int argc, char **argv) {
         };
         if (a.has("points")) n->shapePoints = parsePts(a.get("points"));
         if (a.has("ctrls")) n->shapeCtrls = parsePts(a.get("ctrls"));
+        if (a.has("mode")) {
+            n->shapeMode = a.get("mode");
+            if (!QStringList{"filled", "outline", "both"}.contains(n->shapeMode))
+                return fail("bad --mode " + n->shapeMode);
+        }
         if (a.has("fill")) n->fill = a.get("fill");
         if (a.has("fill2")) n->fill2 = a.get("fill2");
         if (a.has("no-fill2")) n->fill2.clear();
-        if (a.has("stroke")) n->shapeStroke = a.get("stroke");
-        if (a.has("stroke-w")) n->shapeStrokeW = a.get("stroke-w").toDouble();
-        if (a.has("cap")) n->strokeCap = a.get("cap");
-        if (a.has("join")) n->strokeJoin = a.get("join");
-        if (a.has("dash")) n->dash = a.get("dash");
+        if (a.has("outline")) n->shapeStroke = a.get("outline");
+        if (a.has("outline-w")) n->shapeStrokeW = a.get("outline-w").toDouble();
         if (a.has("tag")) {
             n->semanticTag = a.get("tag");
             if (n->semanticTag != "none" && !a.has("export") &&
@@ -988,6 +1118,7 @@ int main(int argc, char **argv) {
         if (a.has("export")) n->exportMode = a.get("export");
         QRectF b = shapeLocalBounds(*n);
         QJsonObject out{{"layer", n->name}, {"type", "shape"}, {"kind", n->shapeKind},
+                        {"mode", n->shapeMode},
                         {"tag", n->semanticTag}, {"export", n->exportMode},
                         {"bounds", QJsonObject{{"x", b.x()}, {"y", b.y()},
                                                {"w", b.width()}, {"h", b.height()}}}};
