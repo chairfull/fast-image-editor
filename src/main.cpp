@@ -149,8 +149,11 @@ int main(int argc, char **argv) {
                            "extract-preview", "inspect", "unpack", "compact", "relink",
                            "transform", "duplicate", "crop", "add-mask", "bench-edit",
                            "group", "ungroup", "move", "delete", "set-storage", "workspace",
-                           "crunch", "set-source", "paint",
-                           "layers", "help", "--help"};
+                           "crunch", "set-source", "paint", "symbols",
+                           "convert-to-symbol", "duplicate-symbol", "delete-symbol",
+                           "rename-symbol", "swap-symbol", "break-apart",
+                           "export-symbol", "delete-marker", "set-instance",
+                           "stamp-place", "layers", "help", "--help"};
     bool isCli = cliCmds.contains(cmd);
     if (isCli && qEnvironmentVariableIsEmpty("DISPLAY"))
         qputenv("QT_QPA_PLATFORM", "offscreen");
@@ -208,6 +211,12 @@ int main(int argc, char **argv) {
                " crunch DOC [--lossy photo90|photo95|jxl|quant565|quant555|quant444|chroma2] [--use-size] [--dry-run]\n"
                " set-source DOC [--layer L] --mode embed|linked (no layer = import default)\n"
                " paint DOC --layer L --x --y [--radius R] [--color #rrggbb] [--erase]\n"
+               " convert-to-symbol DOC --layers a,b [--into SYM] [--name S] | symbols DOC\n"
+               " duplicate-symbol DOC --symbol S [--name N] | delete-symbol DOC --symbol S [--delete-instances]\n"
+               " rename-symbol DOC --symbol S --name N | export-symbol DOC --symbol S out.png\n"
+               " swap-symbol DOC --layer L --symbol S | break-apart DOC --layer L [--into SYM]\n"
+               " set-instance DOC --layer L [--clip C|--no-clip] [--frame N] [--variant g=o]...\n"
+               " stamp-place DOC --layer L --cell x,y [--erase] [--grid N|WxH] | delete-marker DOC --name M\n"
                " compact DOC | layers DOC | bench-edit DOC\n");
         return 0;
     }
@@ -479,12 +488,11 @@ int main(int argc, char **argv) {
     if (cmd == "create-symbol") {
         QString size = a.get("size", "256x256");
         auto parts = size.split('x');
-        Symbol s; s.id = newId();
-        s.name = a.get("name", "symbol" + QString::number(doc.symbols.size()));
-        s.w = parts.value(0).toInt(); s.h = parts.value(1).toInt();
-        doc.symbols.append(s);
+        Symbol *s = createSymbol(doc, a.get("name", "symbol"),
+                                 parts.value(0).toInt(), parts.value(1).toInt());
+        QString sname = s->name, sid = s->id;
         if (!saveOrFail(doc, path)) return 1;
-        printJson({{"symbol", s.name}, {"id", s.id}});
+        printJson({{"symbol", sname}, {"id", sid}});
         return 0;
     }
     if (cmd == "add-instance" || cmd == "add-stamp") {
@@ -508,7 +516,9 @@ int main(int argc, char **argv) {
             if (parts.size() == 2) n.variantChoices[parts[0]] = parts[1];
         }
         if (cmd == "add-stamp") {
-            n.gridW = n.gridH = a.get("grid", "64").toDouble();
+            auto gp = a.get("grid", "64").split('x');
+            n.gridW = gp.value(0).toDouble();
+            n.gridH = gp.size() > 1 ? gp[1].toDouble() : n.gridW;
             for (auto &cell : a.get("cells").split(';', Qt::SkipEmptyParts)) {
                 auto xy = cell.split(',');
                 Placement p;
@@ -540,7 +550,7 @@ int main(int argc, char **argv) {
         g.name = a.get("group");
         g.options = a.get("options").split(',', Qt::SkipEmptyParts);
         g.def = a.get("default", g.options.value(0));
-        sym->variantGroups.append(g);
+        if (!upsertVariantGroup(*sym, g, &err)) return fail(err);
         if (!saveOrFail(doc, path)) return 1;
         printJson({{"variant_group", g.name}, {"options", QJsonArray::fromStringList(g.options)}});
         return 0;
@@ -563,7 +573,7 @@ int main(int argc, char **argv) {
         c.end = a.get("end", "0").toInt();
         c.fps = a.get("fps", "12").toDouble();
         c.mode = a.get("mode", "loop");
-        sym->clips.append(c);
+        if (!upsertClip(*sym, c, &err)) return fail(err);
         if (!saveOrFail(doc, path)) return 1;
         printJson({{"clip", c.name}, {"start", c.start}, {"end", c.end}});
         return 0;
@@ -704,6 +714,141 @@ int main(int argc, char **argv) {
         n->maskInvert = a.has("invert");
         if (!saveOrFail(doc, path)) return 1;
         printJson({{"layer", n->name}, {"mask", true}});
+        return 0;
+    }
+    if (cmd == "symbols") {
+        QJsonArray arr;
+        for (auto &s : doc.symbols)
+            arr.append(QJsonObject{{"name", s.name}, {"id", s.id}, {"w", s.w}, {"h", s.h},
+                                   {"instances", symbolInstanceCount(doc, s.id)},
+                                   {"root", s.id == doc.rootId},
+                                   {"nodes", int(s.nodes.size())}});
+        printJson({{"symbols", arr}});
+        return 0;
+    }
+    if (cmd == "convert-to-symbol") {
+        Symbol *sym = targetSymbol(doc, a);
+        if (!sym) return fail("no such symbol: " + a.get("into"));
+        QStringList ids;
+        for (auto &name : a.get("layers").split(',', Qt::SkipEmptyParts)) {
+            Node *n = findNode(*sym, name.trimmed());
+            if (!n) return fail("no such layer: " + name);
+            ids.append(n->id);
+        }
+        QString sid, iid;
+        if (!convertToSymbol(doc, *sym, ids, a.get("name"), &err, &sid, &iid))
+            return fail(err);
+        Symbol *made = doc.symbol(sid);
+        QString sname = made ? made->name : sid;
+        int sw = made ? made->w : 0, sh = made ? made->h : 0;
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"symbol", sname}, {"id", sid}, {"instance_id", iid},
+                   {"w", sw}, {"h", sh}});
+        return 0;
+    }
+    if (cmd == "duplicate-symbol") {
+        Symbol *src = doc.symbolByName(a.get("symbol"));
+        if (!src) return fail("no such symbol");
+        Symbol *copy = duplicateSymbol(doc, src->id, a.get("name"));
+        if (!copy) return fail("duplicate failed");
+        QString name = copy->name, id = copy->id;
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"symbol", name}, {"id", id}});
+        return 0;
+    }
+    if (cmd == "delete-symbol") {
+        Symbol *src = doc.symbolByName(a.get("symbol"));
+        if (!src) return fail("no such symbol");
+        QString name = src->name;
+        int instances = 0;
+        if (!deleteSymbol(doc, src->id, a.has("delete-instances"), &err, &instances))
+            return fail(err);
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"deleted", name}, {"instances_removed", instances}});
+        return 0;
+    }
+    if (cmd == "rename-symbol") {
+        Symbol *src = doc.symbolByName(a.get("symbol"));
+        if (!src) return fail("no such symbol");
+        if (!renameSymbol(doc, src->id, a.get("name"), &err)) return fail(err);
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"symbol", a.get("name")}});
+        return 0;
+    }
+    if (cmd == "export-symbol") {
+        Symbol *src = doc.symbolByName(a.get("symbol"));
+        if (!src || a.pos.size() < 2) return fail("export-symbol DOC --symbol S out.png");
+        QMap<QString, QString> choices;
+        for (auto &v : a.opts.value("variant")) {
+            auto parts = v.split('=');
+            if (parts.size() == 2) choices[parts[0]] = parts[1];
+        }
+        int frame = a.has("frame") ? a.get("frame").toInt() : -1;
+        QImage img = renderSymbolCpu(doc, *src, 1.0, choices, frame);
+        if (!saveImageFile(img, a.pos[1], 90, &err)) return fail(err);
+        printJson({{"exported", a.pos[1]}, {"symbol", src->name},
+                   {"width", img.width()}, {"height", img.height()}});
+        return 0;
+    }
+    if (cmd == "swap-symbol" || cmd == "set-instance") {
+        Symbol *sym = targetSymbol(doc, a);
+        Node *n = nodeArg(doc, a);
+        if (!sym || !n) return fail("no such layer");
+        if (a.has("symbol")) {
+            Symbol *target = doc.symbolByName(a.get("symbol"));
+            if (!target) return fail("no such symbol");
+            if (!swapInstanceSymbol(doc, *sym, n->id, target->id, &err)) return fail(err);
+            n = findNode(*sym, n->id);
+        }
+        if (cmd == "set-instance") {
+            if (n->type != "instance" && n->type != "stamp") return fail("select an instance");
+            if (a.has("no-clip")) { n->clipName.clear(); n->clipFrame = 0; }
+            if (a.has("clip")) n->clipName = a.get("clip");
+            if (a.has("frame")) n->clipFrame = a.get("frame").toInt();
+            for (auto &v : a.opts.value("variant")) {
+                auto parts = v.split('=');
+                if (parts.size() == 2) n->variantChoices[parts[0]] = parts[1];
+            }
+        }
+        QJsonObject out{{"layer", n->name}, {"symbol_id", n->symbolId},
+                        {"clip", n->clipName}, {"clip_frame", n->clipFrame}};
+        if (!saveOrFail(doc, path)) return 1;
+        printJson(out);
+        return 0;
+    }
+    if (cmd == "break-apart") {
+        Symbol *sym = targetSymbol(doc, a);
+        Node *n = nodeArg(doc, a);
+        if (!sym || !n) return fail("no such layer");
+        QString gid;
+        if (!breakApartInstance(doc, *sym, n->id, &err, &gid)) return fail(err);
+        if (!saveOrFail(doc, path)) return 1;
+        Node *g = findNode(*sym, gid);
+        printJson({{"group", g ? g->name : gid}, {"id", gid},
+                   {"children", g ? int(g->children.size()) : 0}});
+        return 0;
+    }
+    if (cmd == "delete-marker") {
+        Symbol *sym = targetSymbol(doc, a);
+        if (!sym || !deleteMarker(*sym, a.get("name"))) return fail("no such marker");
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"deleted_marker", a.get("name")}});
+        return 0;
+    }
+    if (cmd == "stamp-place") {
+        Node *n = nodeArg(doc, a);
+        if (!n || n->type != "stamp") return fail("select a stamp layer");
+        if (a.has("grid")) {
+            auto gp = a.get("grid").split('x');
+            n->gridW = gp.value(0).toDouble();
+            n->gridH = gp.size() > 1 ? gp[1].toDouble() : n->gridW;
+        }
+        auto xy = a.get("cell").split(',');
+        if (xy.size() != 2) return fail("stamp-place DOC --layer L --cell x,y [--erase]");
+        bool changed = stampPlace(*n, xy[0].toInt(), xy[1].toInt(), a.has("erase"));
+        int count = int(n->placements.size());
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"layer", n->name}, {"changed", changed}, {"placements", count}});
         return 0;
     }
     if (cmd == "crop") {

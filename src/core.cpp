@@ -145,7 +145,7 @@ static QImage decodeImageBytes(const QByteArray &data) {
             return copy;
         }
     }
-    return {};
+    return decodeViaFfmpeg(data);  // AVIF etc: no Qt plugin, ffmpeg if present
 }
 // ---- filters ----
 QStringList filterTypes() {
@@ -835,6 +835,410 @@ Node *duplicateNode(Symbol &sym, const QString &id) {
         }
     }
     return nullptr;
+}
+
+
+// ---- symbols: creation / library ops ----
+static QRect rasterBounds(const Node &node);
+QString uniqueSymbolName(const Document &doc, const QString &baseIn) {
+    QString base = baseIn.trimmed().isEmpty() ? "symbol" : baseIn.trimmed();
+    auto taken = [&](const QString &n) {
+        for (auto &sym : doc.symbols) if (sym.name == n) return true;
+        return false;
+    };
+    if (!taken(base)) return base;
+    for (int i = 2;; i++) {
+        QString n = base + " " + QString::number(i);
+        if (!taken(n)) return n;
+    }
+}
+QRectF nodeLocalBounds(Document &doc, const Node &node) {
+    if (node.type == "raster") return QRectF(rasterBounds(node));
+    if (node.type == "group") {
+        QRectF out;
+        for (auto &c : node.children) {
+            QRectF b = nodeParentBounds(doc, c);
+            out = out.isNull() ? b : out.united(b);
+        }
+        return out.isNull() ? QRectF(0, 0, 1, 1) : out;
+    }
+    if (node.type == "instance") {
+        const Symbol *t = doc.symbol(node.symbolId);
+        return t ? QRectF(0, 0, qMax(1, t->w), qMax(1, t->h)) : QRectF(0, 0, 1, 1);
+    }
+    if (node.type == "stamp") {
+        QRectF out;
+        for (auto &p : node.placements) {
+            const Symbol *t = doc.symbol(p.symbolId.isEmpty() ? node.symbolId : p.symbolId);
+            QRectF r(0, 0, t ? qMax(1, t->w) : node.gridW, t ? qMax(1, t->h) : node.gridH);
+            QTransform px;
+            px.translate(p.useCell ? p.cellX * node.gridW : p.x,
+                         p.useCell ? p.cellY * node.gridH : p.y);
+            px.rotate(p.rotation);
+            px.scale(p.scaleX * (p.flipX ? -1 : 1), p.scaleY * (p.flipY ? -1 : 1));
+            QRectF b = px.mapRect(r);
+            out = out.isNull() ? b : out.united(b);
+        }
+        if (!out.isNull()) return out;
+        const Symbol *t = doc.symbol(node.symbolId);
+        return QRectF(0, 0, t ? qMax(1, t->w) : node.gridW, t ? qMax(1, t->h) : node.gridH);
+    }
+    if (node.type == "marker") {
+        QRectF out;
+        for (auto &m : node.markers) {
+            QRectF r(m.x, m.y, qMax(1.0, m.w), qMax(1.0, m.h));
+            if (m.type == "polygon")
+                for (auto &pt : m.points) r = r.united(QRectF(pt, QSizeF(1, 1)));
+            out = out.isNull() ? r : out.united(r);
+        }
+        return out.isNull() ? QRectF(0, 0, 1, 1) : out;
+    }
+    return QRectF(0, 0, 1, 1);
+}
+QRectF nodeParentBounds(Document &doc, const Node &node) {
+    return node.transform().mapRect(nodeLocalBounds(doc, node));
+}
+int symbolInstanceCount(const Document &doc, const QString &symbolId) {
+    int count = 0;
+    std::function<void(const QVector<Node> &)> walk = [&](const QVector<Node> &nodes) {
+        for (auto &n : nodes) {
+            if ((n.type == "instance" || n.type == "stamp") && n.symbolId == symbolId) count++;
+            for (auto &p : n.placements) if (p.symbolId == symbolId) count++;
+            walk(n.children);
+        }
+    };
+    for (auto &s : doc.symbols) walk(s.nodes);
+    return count;
+}
+Symbol *createSymbol(Document &doc, const QString &name, int w, int h) {
+    Symbol s;
+    s.id = newId();
+    s.name = uniqueSymbolName(doc, name);
+    s.w = qMax(1, w); s.h = qMax(1, h);
+    doc.symbols.append(s);
+    return &doc.symbols.last();
+}
+static QStringList nodeSymbolRefs(const Node &n) {
+    QStringList refs;
+    if ((n.type == "instance" || n.type == "stamp") && !n.symbolId.isEmpty())
+        refs.append(n.symbolId);
+    for (auto &p : n.placements) if (!p.symbolId.isEmpty()) refs.append(p.symbolId);
+    for (auto &c : n.children) refs.append(nodeSymbolRefs(c));
+    return refs;
+}
+bool convertToSymbol(Document &doc, Symbol &parentIn, const QStringList &ids,
+                     const QString &name, QString *err, QString *symbolId,
+                     QString *instanceId) {
+    if (ids.isEmpty()) { if (err) *err = "nothing selected"; return false; }
+    QString parentId = parentIn.id;
+    QVector<Node> *list = parentList(parentIn, ids[0]);
+    if (!list) { if (err) *err = "no such layer: " + ids[0]; return false; }
+    QVector<int> idx;
+    for (auto &id : ids) {
+        if (parentList(parentIn, id) != list) {
+            if (err) *err = "convert needs layers from the same level";
+            return false;
+        }
+        int at = -1;
+        for (int i = 0; i < list->size(); i++) if ((*list)[i].id == id) at = i;
+        if (at < 0) { if (err) *err = "no such layer: " + id; return false; }
+        if (!idx.contains(at)) idx.append(at);
+    }
+    std::sort(idx.begin(), idx.end());
+    // cycle: a contained reference that (transitively) contains the parent
+    // would make parent -> new -> ref -> parent.
+    for (int i : idx)
+        for (auto &ref : nodeSymbolRefs((*list)[i])) {
+            QString cyc;
+            if (!canContain(doc, parentId, ref, &cyc)) {
+                if (err) *err = "recursion rejected: " + cyc;
+                return false;
+            }
+        }
+    QRectF bounds;
+    for (int i : idx) {
+        QRectF b = nodeParentBounds(doc, (*list)[i]);
+        bounds = bounds.isNull() ? b : bounds.united(b);
+    }
+    if (bounds.isNull() || bounds.width() <= 0 || bounds.height() <= 0)
+        bounds = QRectF(0, 0, 256, 256);
+    QPointF origin = bounds.topLeft();
+    Symbol sym;
+    sym.id = newId();
+    sym.name = uniqueSymbolName(doc, name.isEmpty() ? (*list)[idx[0]].name : name);
+    sym.w = qMax(1, int(std::ceil(bounds.width())));
+    sym.h = qMax(1, int(std::ceil(bounds.height())));
+    bool single = idx.size() == 1;
+    Node inst;
+    inst.id = newId();
+    inst.type = "instance";
+    inst.name = sym.name;
+    inst.symbolId = sym.id;
+    inst.x = origin.x(); inst.y = origin.y();
+    for (int i : idx) {
+        Node copy = (*list)[i];
+        reidDeep(copy);
+        copy.x -= origin.x();
+        copy.y -= origin.y();
+        if (!copy.variantGroup.isEmpty()) {
+            bool have = false;
+            for (auto &g : sym.variantGroups) if (g.name == copy.variantGroup) have = true;
+            if (!have)
+                for (auto &g : parentIn.variantGroups)
+                    if (g.name == copy.variantGroup) sym.variantGroups.append(g);
+        }
+        if (copy.frame >= 0 && sym.clips.isEmpty()) sym.clips = parentIn.clips;
+        if (single) {
+            // instance carries the node's presentation; inner node is plain
+            inst.visible = copy.visible;
+            inst.opacity = copy.opacity;
+            inst.blend = copy.blend;
+            inst.exportMode = copy.exportMode;
+            inst.filters = copy.filters;
+            inst.variantGroup = copy.variantGroup;
+            inst.variantOption = copy.variantOption;
+            inst.frame = copy.frame;
+            inst.tags = copy.tags;
+            copy.visible = true; copy.opacity = 1; copy.blend = "normal";
+            copy.exportMode = "inherit"; copy.filters.clear();
+            copy.variantGroup.clear(); copy.variantOption.clear();
+            copy.frame = -1; copy.tags.clear();
+            sym.variantGroups.clear();
+            sym.clips.clear();
+        }
+        sym.nodes.append(copy);
+    }
+    int insertAt = idx.last() - int(idx.size()) + 1;
+    doc.symbols.append(sym); // may reallocate: re-find parent/list
+    Symbol *parent = doc.symbol(parentId);
+    list = parentList(*parent, ids[0]);
+    for (int i = int(idx.size()) - 1; i >= 0; i--) list->remove(idx[i]);
+    list->insert(qBound(0, insertAt, int(list->size())), inst);
+    if (symbolId) *symbolId = sym.id;
+    if (instanceId) *instanceId = inst.id;
+    return validateDag(doc, err);
+}
+Symbol *duplicateSymbol(Document &doc, const QString &symbolId, const QString &name) {
+    const Symbol *src = doc.symbol(symbolId);
+    if (!src) return nullptr;
+    Symbol copy = *src;
+    copy.id = newId();
+    copy.name = uniqueSymbolName(doc, name.isEmpty() ? src->name + " copy" : name);
+    for (auto &n : copy.nodes) reidDeep(n);
+    doc.symbols.append(copy);
+    return &doc.symbols.last();
+}
+bool renameSymbol(Document &doc, const QString &symbolId, const QString &name, QString *err) {
+    Symbol *s = doc.symbol(symbolId);
+    if (!s) { if (err) *err = "no such symbol"; return false; }
+    QString n = name.trimmed();
+    if (n.isEmpty()) { if (err) *err = "empty name"; return false; }
+    for (auto &o : doc.symbols)
+        if (o.id != symbolId && o.name == n) {
+            if (err) *err = "symbol name taken: " + n;
+            return false;
+        }
+    s->name = n;
+    return true;
+}
+bool deleteSymbol(Document &doc, const QString &symbolId, bool deleteInstances,
+                  QString *err, int *instances) {
+    if (symbolId == doc.rootId) { if (err) *err = "cannot delete the root symbol"; return false; }
+    if (!doc.symbol(symbolId)) { if (err) *err = "no such symbol"; return false; }
+    int count = symbolInstanceCount(doc, symbolId);
+    if (instances) *instances = count;
+    if (count > 0 && !deleteInstances) {
+        if (err) *err = QString("symbol has %1 instance(s)").arg(count);
+        return false;
+    }
+    std::function<void(QVector<Node> &)> scrub = [&](QVector<Node> &nodes) {
+        for (int i = nodes.size() - 1; i >= 0; i--) {
+            Node &n = nodes[i];
+            if ((n.type == "instance" || n.type == "stamp") && n.symbolId == symbolId) {
+                nodes.remove(i);
+                continue;
+            }
+            for (int j = n.placements.size() - 1; j >= 0; j--)
+                if (n.placements[j].symbolId == symbolId) n.placements.remove(j);
+            scrub(n.children);
+        }
+    };
+    for (auto &s : doc.symbols) scrub(s.nodes);
+    for (int i = 0; i < doc.symbols.size(); i++)
+        if (doc.symbols[i].id == symbolId) { doc.symbols.remove(i); break; }
+    return true;
+}
+bool placeInstance(Document &doc, Symbol &parent, const QString &symbolId, double x, double y,
+                   const QString &name, QString *err, QString *instanceId) {
+    const Symbol *target = doc.symbol(symbolId);
+    if (!target) { if (err) *err = "no such symbol"; return false; }
+    QString cyc;
+    if (!canContain(doc, parent.id, symbolId, &cyc)) {
+        if (err) *err = "recursion rejected: " + cyc;
+        return false;
+    }
+    Node n;
+    n.id = newId(); n.type = "instance";
+    n.name = name.isEmpty() ? target->name : name;
+    n.symbolId = symbolId; n.x = x; n.y = y;
+    parent.nodes.append(n);
+    if (instanceId) *instanceId = n.id;
+    return true;
+}
+bool swapInstanceSymbol(Document &doc, Symbol &parent, const QString &nodeId,
+                        const QString &newSymbolId, QString *err) {
+    Node *n = findNode(parent, nodeId);
+    if (!n || (n->type != "instance" && n->type != "stamp")) {
+        if (err) *err = "select an instance";
+        return false;
+    }
+    const Symbol *target = doc.symbol(newSymbolId);
+    if (!target) { if (err) *err = "no such symbol"; return false; }
+    QString cyc;
+    if (!canContain(doc, parent.id, newSymbolId, &cyc)) {
+        if (err) *err = "recursion rejected: " + cyc;
+        return false;
+    }
+    n->symbolId = newSymbolId;
+    bool clipOk = false;
+    for (auto &c : target->clips) if (c.name == n->clipName) clipOk = true;
+    if (!clipOk) { n->clipName.clear(); n->clipFrame = 0; }
+    for (auto it = n->variantChoices.begin(); it != n->variantChoices.end();) {
+        bool ok = false;
+        for (auto &g : target->variantGroups)
+            if (g.name == it.key() && g.options.contains(it.value())) ok = true;
+        if (!ok) it = n->variantChoices.erase(it);
+        else ++it;
+    }
+    for (auto &p : n->placements) p.symbolId = newSymbolId;
+    return true;
+}
+bool breakApartInstance(Document &doc, Symbol &parent, const QString &nodeId,
+                        QString *err, QString *groupId) {
+    Node *parentGroup = nullptr;
+    QVector<Node> *list = parentList(parent, nodeId, &parentGroup);
+    if (!list) { if (err) *err = "no such layer"; return false; }
+    if (parentGroup) {
+        if (err) *err = "instance is in a group — ungroup first (one level only)";
+        return false;
+    }
+    int at = -1;
+    for (int i = 0; i < list->size(); i++) if ((*list)[i].id == nodeId) at = i;
+    if (at < 0 || (*list)[at].type != "instance") {
+        if (err) *err = "select an instance";
+        return false;
+    }
+    Node inst = (*list)[at];
+    const Symbol *target = doc.symbol(inst.symbolId);
+    if (!target) { if (err) *err = "instance target missing"; return false; }
+    for (auto &c : target->nodes)
+        if (c.type == "group") {
+            if (err) *err = "symbol contains a group — break apart would nest groups; edit the symbol instead";
+            return false;
+        }
+    int absFrame = -2; // -2: no clip, keep frame assignments
+    if (!inst.clipName.isEmpty()) {
+        absFrame = -1;
+        for (auto &c : target->clips) {
+            if (c.name != inst.clipName) continue;
+            int len = qMax(1, c.end - c.start + 1), f = inst.clipFrame;
+            if (c.mode == "once") f = qBound(0, f, len - 1);
+            else if (c.mode == "pingpong" && len > 1) {
+                int period = 2 * len - 2;
+                f = ((f % period) + period) % period;
+                if (f >= len) f = period - f;
+            } else f = ((f % len) + len) % len;
+            absFrame = c.start + f;
+        }
+    }
+    Node g;
+    g.id = newId(); g.type = "group"; g.name = inst.name;
+    g.visible = inst.visible; g.opacity = inst.opacity; g.blend = inst.blend;
+    g.exportMode = inst.exportMode; g.filters = inst.filters;
+    g.variantGroup = inst.variantGroup; g.variantOption = inst.variantOption;
+    g.frame = inst.frame; g.tags = inst.tags;
+    g.x = inst.x; g.y = inst.y; g.scaleX = inst.scaleX; g.scaleY = inst.scaleY;
+    g.rotation = inst.rotation; g.flipX = inst.flipX; g.flipY = inst.flipY;
+    for (auto &c0 : target->nodes) {
+        Node c = c0;
+        if (!c.variantGroup.isEmpty()) {
+            QString chosen = inst.variantChoices.value(c.variantGroup);
+            if (chosen.isEmpty())
+                for (auto &vg : target->variantGroups)
+                    if (vg.name == c.variantGroup) chosen = vg.def;
+            if (!chosen.isEmpty() && chosen != c.variantOption) continue;
+            c.variantGroup.clear(); c.variantOption.clear();
+        }
+        if (absFrame >= -1 && c.frame >= 0 && c.frame != absFrame) continue;
+        if (absFrame >= -1) c.frame = -1;
+        reidDeep(c);
+        g.children.append(c);
+    }
+    if (absFrame == -2)
+        for (auto &c : target->clips) {
+            bool have = false;
+            for (auto &pc : parent.clips) if (pc.name == c.name) have = true;
+            if (!have) parent.clips.append(c);
+        }
+    list->remove(at);
+    list->insert(at, g);
+    if (groupId) *groupId = g.id;
+    return true;
+}
+bool upsertVariantGroup(Symbol &sym, const VariantGroup &group, QString *err) {
+    if (group.name.trimmed().isEmpty() || group.options.isEmpty()) {
+        if (err) *err = "variant group needs a name and options";
+        return false;
+    }
+    VariantGroup g = group;
+    if (!g.options.contains(g.def)) g.def = g.options[0];
+    for (auto &o : sym.variantGroups)
+        if (o.name == g.name) { o = g; return true; }
+    sym.variantGroups.append(g);
+    return true;
+}
+bool upsertClip(Symbol &sym, const Clip &clip, QString *err) {
+    if (clip.name.trimmed().isEmpty() || clip.end < clip.start || clip.fps <= 0 ||
+        !QStringList{"loop", "pingpong", "once"}.contains(clip.mode)) {
+        if (err) *err = "clip needs name, end>=start, fps>0, loop|pingpong|once";
+        return false;
+    }
+    for (auto &o : sym.clips)
+        if (o.name == clip.name) { o = clip; return true; }
+    sym.clips.append(clip);
+    return true;
+}
+bool deleteMarker(Symbol &sym, const QString &nameOrId) {
+    std::function<bool(QVector<Node> &)> walk = [&](QVector<Node> &nodes) {
+        for (auto &n : nodes) {
+            for (int i = 0; i < n.markers.size(); i++)
+                if (n.markers[i].id == nameOrId || n.markers[i].name == nameOrId) {
+                    n.markers.remove(i);
+                    return true;
+                }
+            if (walk(n.children)) return true;
+        }
+        return false;
+    };
+    return walk(sym.nodes);
+}
+bool stampPlace(Node &stamp, int cellX, int cellY, bool erase) {
+    for (int i = 0; i < stamp.placements.size(); i++) {
+        const Placement &p = stamp.placements[i];
+        int cx = p.useCell ? p.cellX : int(std::floor(p.x / qMax(1.0, stamp.gridW)));
+        int cy = p.useCell ? p.cellY : int(std::floor(p.y / qMax(1.0, stamp.gridH)));
+        if (cx == cellX && cy == cellY) {
+            if (!erase) return false;
+            stamp.placements.remove(i);
+            return true;
+        }
+    }
+    if (erase) return false;
+    Placement p;
+    p.symbolId = stamp.symbolId;
+    p.useCell = true; p.cellX = cellX; p.cellY = cellY;
+    stamp.placements.append(p);
+    return true;
 }
 
 // ---- DAG / cycle ----
@@ -1679,7 +2083,7 @@ QImage renderSymbolCpu(Document &doc, const Symbol &sym, double scale,
     QImage img(w, h, QImage::Format_RGBA8888);
     img.fill(Qt::transparent);
     QVector<DrawItem> items;
-    collectItems(doc, sym, QTransform::fromScale(scale, scale), 1.0, choices, frame, 0, items);
+    collectItems(doc, sym, QTransform::fromScale(scale, scale), 1.0, choices, frame, 0, items, nullptr, scale);
     QPainter p(&img);
     p.setRenderHint(QPainter::SmoothPixmapTransform);
     for (auto &it : items) {

@@ -44,4 +44,12 @@ run("add-marker", doc, "--name", "hitbox", "--type", "box",
     "--x", "400", "--y", "160", "--w", "160", "--h", "370")
 run("paint", doc, "--layer", "hero", "--x", "150", "--y", "200",
     "--radius", "18", "--color", "#22cc44")
+# slice 4: hat becomes a symbol, placed twice; variant + clip on it
+run("convert-to-symbol", doc, "--layers", "hat", "--name", "hat")
+run("add-instance", doc, "--symbol", "hat", "--name", "hat2", "--x", "90", "--y", "70")
+run("add-variant-group", doc, "--into", "hat", "--group", "style",
+    "--options", "green,red", "--default", "green")
+run("add-clip", doc, "--into", "hat", "--name", "bob",
+    "--start", "0", "--end", "3", "--fps", "8", "--mode", "pingpong")
+run("set-instance", doc, "--layer", "hat2", "--clip", "bob", "--variant", "style=green")
 print(doc)

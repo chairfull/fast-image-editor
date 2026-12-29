@@ -382,4 +382,122 @@ acts = " ".join(rep["layers"][0]["actions"])
 check("use-size applied", "use-size" in acts and rep["file_after"] < rep["file_before"])
 
 
+# ---- slice 4: GUI symbol creation (core/CLI parity) ----
+sdoc = f"{ROOT}/sym.ppaint"
+jrun("create", sdoc, "--size", "400x300")
+jrun("import", sdoc, green, "--name", "hero", "--at", "50,60")
+jrun("import", sdoc, blue, "--name", "bg", "--at", "0,0", "--scale", "0.5")
+jrun("add-filter", sdoc, "--layer", "hero", "--type", "invert")
+jrun("export", sdoc, f"{ROOT}/sym-before.png")
+blobs_before = jrun("inspect", sdoc)["blobs_referenced"]
+out = jrun("convert-to-symbol", sdoc, "--layers", "hero", "--name", "heroSym")
+check("convert origin/size", out["w"] == 100 and out["h"] == 100)
+syms = {s["name"]: s for s in jrun("symbols", sdoc)["symbols"]}
+check("symbols list + instance count", syms["heroSym"]["instances"] == 1
+      and syms["heroSym"]["w"] == 100)
+layers = {l["name"]: l for l in jrun("layers", sdoc)["layers"]}
+check("convert instance in place", layers["heroSym"]["type"] == "instance"
+      and layers["heroSym"]["x"] == 50 and layers["heroSym"]["y"] == 60
+      and layers["heroSym"]["filters"] == 1)
+check("convert source blob not re-encoded",
+      jrun("inspect", sdoc)["blobs_referenced"] == blobs_before)
+jrun("export", sdoc, f"{ROOT}/sym-after.png")
+check("convert pixel-identical",
+      open(f"{ROOT}/sym-before.png", "rb").read()
+      == open(f"{ROOT}/sym-after.png", "rb").read())
+# nested convert: instance -> symbol containing instance
+out = jrun("convert-to-symbol", sdoc, "--layers", "heroSym", "--name", "outer")
+syms = {s["name"]: s for s in jrun("symbols", sdoc)["symbols"]}
+check("nested symbol convert", syms["outer"]["instances"] == 1
+      and syms["heroSym"]["instances"] == 1)
+jrun("export", sdoc, f"{ROOT}/sym-nested.png")
+check("nested convert pixel-identical",
+      open(f"{ROOT}/sym-before.png", "rb").read()
+      == open(f"{ROOT}/sym-nested.png", "rb").read())
+# cycle refusal via swap: heroSym instance inside outer, swap it to outer itself
+r = run("swap-symbol", sdoc, "--layer", "heroSym", "--into", "outer",
+        "--symbol", "outer", expect=1)
+check("swap cycle refused", "recursion" in r.stderr or "cycle" in r.stderr)
+# duplicate symbol shares blobs; rename; export symbol
+out = jrun("duplicate-symbol", sdoc, "--symbol", "heroSym")
+check("duplicate symbol unique name", out["symbol"] == "heroSym copy")
+check("duplicate shares blobs",
+      jrun("inspect", sdoc)["blobs_referenced"] == blobs_before)
+jrun("rename-symbol", sdoc, "--symbol", "heroSym copy", "--name", "heroAlt")
+r = run("rename-symbol", sdoc, "--symbol", "heroAlt", "--name", "heroSym", expect=1)
+check("rename collision refused", "taken" in r.stderr)
+out = jrun("export-symbol", sdoc, "--symbol", "heroSym", f"{ROOT}/heroSym.png")
+check("export symbol png", out["width"] == 100
+      and Image.open(f"{ROOT}/heroSym.png").size == (100, 100))
+# swap keeps transform; break apart pixel-identical
+jrun("transform", sdoc, "--layer", "outer", "--x", "70", "--y", "80")
+out = jrun("swap-symbol", sdoc, "--layer", "outer", "--symbol", "heroAlt")
+layers = {l["name"]: l for l in jrun("layers", sdoc)["layers"]}
+check("swap keeps transform", layers["outer"]["x"] == 70 and layers["outer"]["y"] == 80)
+jrun("export", sdoc, f"{ROOT}/sym-swapped.png")
+out = jrun("break-apart", sdoc, "--layer", "outer")
+check("break apart group", out["children"] == 1)
+jrun("export", sdoc, f"{ROOT}/sym-broken.png")
+check("break apart pixel-identical",
+      open(f"{ROOT}/sym-swapped.png", "rb").read()
+      == open(f"{ROOT}/sym-broken.png", "rb").read())
+# delete symbol: refuse with instances, then delete-instances
+r = run("delete-symbol", sdoc, "--symbol", "heroSym", expect=1)
+check("delete symbol with instances refused", "instance" in r.stderr)
+out = jrun("delete-symbol", sdoc, "--symbol", "heroSym", "--delete-instances")
+check("delete symbol + instances", out["instances_removed"] >= 1
+      and "heroSym" not in {s["name"] for s in jrun("symbols", sdoc)["symbols"]})
+r = run("delete-symbol", sdoc, "--symbol", "sym", expect=1)
+check("delete root refused", "root" in r.stderr)
+# convert group + multi-layer
+gdoc2 = f"{ROOT}/symgroup.ppaint"
+jrun("create", gdoc2, "--size", "300x300")
+jrun("import", gdoc2, red, "--name", "a", "--at", "10,10", "--scale", "0.5")
+jrun("import", gdoc2, green, "--name", "b", "--at", "60,60")
+jrun("group", gdoc2, "--layers", "a,b", "--name", "pair")
+jrun("export", gdoc2, f"{ROOT}/pair-before.png")
+out = jrun("convert-to-symbol", gdoc2, "--layers", "pair", "--name", "pairSym")
+jrun("export", gdoc2, f"{ROOT}/pair-after.png")
+check("convert group pixel-identical",
+      open(f"{ROOT}/pair-before.png", "rb").read()
+      == open(f"{ROOT}/pair-after.png", "rb").read())
+# break apart symbol containing a group refused (one level)
+jrun("create-symbol", gdoc2, "--name", "hasGroup", "--size", "100x100")
+jrun("import", gdoc2, blue, "--into", "hasGroup", "--name", "x", "--at", "0,0")
+jrun("import", gdoc2, green, "--into", "hasGroup", "--name", "y", "--at", "10,10")
+jrun("group", gdoc2, "--into", "hasGroup", "--layers", "x,y", "--name", "inner")
+jrun("add-instance", gdoc2, "--symbol", "hasGroup", "--name", "hg", "--x", "5", "--y", "5")
+r = run("break-apart", gdoc2, "--layer", "hg", expect=1)
+check("break apart group-containing refused", "group" in r.stderr)
+# variant/clip upsert edits in place; set-instance choices
+jrun("add-variant-group", gdoc2, "--into", "pairSym", "--group", "outfit",
+     "--options", "none,hat", "--default", "none")
+jrun("add-variant-group", gdoc2, "--into", "pairSym", "--group", "outfit",
+     "--options", "none,hat,cap", "--default", "hat")
+jrun("add-clip", gdoc2, "--into", "pairSym", "--name", "idle",
+     "--start", "0", "--end", "3", "--fps", "8", "--mode", "loop")
+jrun("add-clip", gdoc2, "--into", "pairSym", "--name", "idle",
+     "--start", "0", "--end", "5", "--fps", "12", "--mode", "pingpong")
+out = jrun("set-instance", gdoc2, "--layer", "pairSym", "--clip", "idle",
+           "--frame", "2", "--variant", "outfit=cap")
+check("set-instance clip/variant", out["clip"] == "idle" and out["clip_frame"] == 2)
+man = jrun("export-separate", gdoc2, f"{ROOT}/pair-sep")
+check("variant/clip upsert single",
+      len([g for g in man["variant_groups"] if g["name"] == "outfit"]) <= 1)
+# markers + stamp placement ops
+jrun("add-marker", gdoc2, "--name", "origin", "--x", "150", "--y", "300")
+jrun("add-marker", gdoc2, "--name", "tmp", "--x", "1", "--y", "1")
+out = jrun("delete-marker", gdoc2, "--name", "tmp")
+check("delete marker", out["deleted_marker"] == "tmp")
+jrun("add-stamp", gdoc2, "--symbol", "pairSym", "--name", "grid",
+     "--grid", "64x32", "--cells", "0,0")
+out = jrun("stamp-place", gdoc2, "--layer", "grid", "--cell", "1,2")
+check("stamp place", out["changed"] is True and out["placements"] == 2)
+out = jrun("stamp-place", gdoc2, "--layer", "grid", "--cell", "1,2")
+check("stamp place idempotent", out["changed"] is False and out["placements"] == 2)
+out = jrun("stamp-place", gdoc2, "--layer", "grid", "--cell", "1,2", "--erase")
+check("stamp erase", out["changed"] is True and out["placements"] == 1)
+out = jrun("stamp-place", gdoc2, "--layer", "grid", "--cell", "3,3", "--grid", "32")
+check("stamp grid resize", out["placements"] == 2)
+
 print(f"{PASS} PASS")

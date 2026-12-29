@@ -7,6 +7,11 @@ Fast image editor for games. Kit-bashing first, agents first.
 - Tabs per project/symbol, each remembering its workspace. Symbol = flat
   layers; group = one level inside a symbol; deeper = symbol.
 - Layers/symbols/instances/stamps/markers; export separate, flattened, or data.
+- GUI symbols: F8 converts layer(s)/group to a symbol (origin = selection
+  bounds top-left, instance replaces in place); library panel places
+  instances (drag or Place+click), rename/duplicate/delete/export; instance
+  clip/variant/swap/break-apart; variant+clip editors; Mark tool (click
+  point, drag box); Stamp tool paints grid placements.
 - Kitbash layers keep their original JPEG/WebP/AVIF/JXL bytes (deduped);
   paint lands in delta tiles, erase in a mask. Linked mode stores no bytes.
 - Crunch (File menu / `crunch` CLI): best storage per layer, dry-run report.

@@ -41,6 +41,14 @@
 #include <QToolBar>
 #include <QVBoxLayout>
 #include <QWheelEvent>
+#include <QInputDialog>
+#include <QDialog>
+#include <QLineEdit>
+#include <QSpinBox>
+#include <QDoubleSpinBox>
+#include <QDrag>
+#include <QPixmap>
+#include <QJsonDocument>
 #include <cmath>
 
 using namespace pp;
@@ -207,12 +215,12 @@ bool benchGpuFilter(const QImage &imgIn, const QVector<Filter> &filters,
 // edits update parent tabs live; dirty/undo belong to the document session.
 // Per-tab workspace (zoom/pan/tool/brush/colour/markers/variant/clip/folds)
 // persists in QSettings keyed by file+symbol, never in the .ppaint.
-enum Tool { TMove, TBrush, TEraser, TFill, TPicker };
+enum Tool { TMove, TBrush, TEraser, TFill, TPicker, TMarker, TStamp };
 static QString toolName(Tool t) {
-    return QStringList{"move", "brush", "eraser", "fill", "picker"}[t];
+    return QStringList{"move", "brush", "eraser", "fill", "picker", "marker", "stamp"}[t];
 }
 static Tool toolFromName(const QString &n) {
-    int i = QStringList{"move", "brush", "eraser", "fill", "picker"}.indexOf(n);
+    int i = QStringList{"move", "brush", "eraser", "fill", "picker", "marker", "stamp"}.indexOf(n);
     return i < 0 ? TMove : Tool(i);
 }
 struct Session {
@@ -253,6 +261,20 @@ protected:
         if (onDrop && !ids.isEmpty()) onDrop(ids, targetRow, where);
     }
 };
+class LibraryList : public QListWidget {
+public:
+    explicit LibraryList(QWidget *p) : QListWidget(p) {
+        setDragEnabled(true);
+        setIconSize(QSize(44, 44));
+    }
+protected:
+    QMimeData *mimeData(const QList<QListWidgetItem *> &items) const override {
+        auto *m = new QMimeData();
+        if (!items.isEmpty())
+            m->setText("photon-symbol:" + items[0]->data(Qt::UserRole).toString());
+        return m;
+    }
+};
 class MainWin : public QMainWindow {
 public:
     QVector<Tab> tabs;
@@ -272,6 +294,14 @@ public:
     QSlider *paramSliders[3] = {nullptr, nullptr, nullptr};
     QLabel *paramLabels[3] = {nullptr, nullptr, nullptr};
     QCheckBox *markerCheck = nullptr;
+    LibraryList *libraryList = nullptr;
+    QLineEdit *librarySearch = nullptr;
+    QListWidget *markerList = nullptr;
+    QWidget *instanceBox = nullptr;
+    QVBoxLayout *instanceLayout = nullptr;
+    QTimer *playTimer = nullptr;
+    QString pendingPlaceSymbolId;
+    QHash<QString, QPixmap> thumbCache;
     QPushButton *colorBtn = nullptr;
     QVector<QPushButton *> toolBtns;
     QTimer *wsTimer = nullptr;
@@ -285,6 +315,8 @@ public:
         wsTimer->setSingleShot(true);
         wsTimer->setInterval(400);
         connect(wsTimer, &QTimer::timeout, this, [this]() { saveWs(tab()); });
+        playTimer = new QTimer(this);
+        connect(playTimer, &QTimer::timeout, this, [this]() { playStep(); });
     }
     Tab &tab() { return tabs[cur]; }
     Session &session() { return *tab().s; }
@@ -370,6 +402,24 @@ public:
     void switchTab(int index, bool syncCurrent = true);
     void groupSelected();
     void ungroupSelected();
+    void refreshLibrary();
+    void refreshInstanceProps();
+    void refreshMarkers();
+    QString librarySymbolId();
+    void convertSelectedToSymbol();
+    void newSymbolDialog();
+    void placeLibrarySymbol();
+    void duplicateLibrarySymbol();
+    void deleteLibrarySymbol();
+    void renameLibrarySymbol();
+    void exportLibrarySymbol();
+    void breakApartSelected();
+    void swapSelectedDialog();
+    void variantGroupDialog();
+    void assignVariantDialog();
+    void clipDialog();
+    void playToggle();
+    void playStep();
     void dropLayers(const QStringList &ids, int row, int where);
 protected:
     void closeEvent(QCloseEvent *e) override;
@@ -392,6 +442,11 @@ public:
     bool glReady = false;
     QPointF lastPos, dragStart;
     bool dragging = false, panning = false, painting = false;
+    bool markerDragging = false, stampPainting = false;
+    QPointF markerStartCanvas;
+    QString dragMarkerNodeId;
+    int dragMarkerIndex = -1;
+    QPointF dragMarkerStartXY;
     double startX = 0, startY = 0, startScale = 1, startRot = 0;
     QTransform dragParentXf;
     explicit Canvas(MainWin *w) : win(w) {
@@ -472,6 +527,8 @@ protected:
     }
     void paintGL() override {
         QElapsedTimer timer; timer.start();
+        QPainter p(this);
+        p.beginNativePainting();
         glViewport(0, 0, width() * devicePixelRatio(), height() * devicePixelRatio());
         glClearColor(0.12f, 0.12f, 0.13f, 1);
         glClear(GL_COLOR_BUFFER_BIT);
@@ -520,7 +577,7 @@ protected:
             quad.draw(0, 0, it.img.width(), it.img.height());
         }
         plain.release();
-        QPainter p(this);
+        p.endNativePainting();
         p.setRenderHint(QPainter::Antialiasing);
         if (win->showMarkers) {
             p.setPen(QPen(QColor(255, 200, 40), 1.5));
@@ -537,6 +594,27 @@ protected:
                 }
                 p.drawText(c + QPointF(8, -8), pm.marker.name);
             }
+        }
+        if (Node *sn = win->selectedNode();
+            sn && sn->type == "stamp" && (win->tool == TStamp)) {
+            p.setPen(QPen(QColor(120, 220, 120, 140), 1, Qt::DotLine));
+            QTransform xf = win->selectedParentXf() * sn->transform();
+            for (int gx = 0; gx <= win->viewW(); gx += qMax(1, int(sn->gridW))) {
+                QPointF a = pan + xf.map(QPointF(gx, 0)) * zoom;
+                QPointF b = pan + xf.map(QPointF(gx, win->viewH())) * zoom;
+                p.drawLine(a, b);
+            }
+            for (int gy = 0; gy <= win->viewH(); gy += qMax(1, int(sn->gridH))) {
+                QPointF a = pan + xf.map(QPointF(0, gy)) * zoom;
+                QPointF b = pan + xf.map(QPointF(win->viewW(), gy)) * zoom;
+                p.drawLine(a, b);
+            }
+        }
+        if (markerDragging) {
+            p.setPen(QPen(QColor(255, 200, 40), 1.5, Qt::DashLine));
+            p.setBrush(Qt::NoBrush);
+            p.drawRect(QRectF(pan + markerStartCanvas * zoom,
+                              pan + toCanvas(mapFromGlobal(QCursor::pos())) * zoom));
         }
         if (Node *n = win->selectedNode()) {
             QSize sz;
@@ -628,16 +706,119 @@ protected:
         if ((n->type == "instance" || n->type == "stamp") && !n->symbolId.isEmpty())
             win->openSymbolTab(n->symbolId);
     }
+    Node *markerHolder(bool create) {
+        Symbol *sym = win->viewSym();
+        for (auto &n : sym->nodes) if (n.type == "marker") return &n;
+        if (!create) return nullptr;
+        Node mn; mn.id = newId(); mn.name = "markers"; mn.type = "marker";
+        mn.exportMode = "data";
+        sym->nodes.append(mn);
+        return &sym->nodes.last();
+    }
+    // existing marker near canvas pos (view-symbol coords), or nullptr
+    Marker *markerAt(QPointF c, QString *nodeId = nullptr, int *index = nullptr) {
+        Symbol *sym = win->viewSym();
+        double tol = 10.0 / qMax(0.05, zoom);
+        std::function<Marker *(QVector<Node> &, const QTransform &)> walk =
+            [&](QVector<Node> &nodes, const QTransform &parent) -> Marker * {
+            for (auto &n : nodes) {
+                QTransform xf = parent * n.transform();
+                if (n.type == "marker") {
+                    bool ok = false;
+                    QPointF local = xf.inverted(&ok).map(c);
+                    if (!ok) continue;
+                    for (int i = 0; i < n.markers.size(); i++) {
+                        Marker &m = n.markers[i];
+                        QRectF r(m.x, m.y, qMax(1.0, m.w), qMax(1.0, m.h));
+                        if (r.adjusted(-tol, -tol, tol, tol).contains(local)) {
+                            if (nodeId) *nodeId = n.id;
+                            if (index) *index = i;
+                            return &m;
+                        }
+                    }
+                }
+                if (Marker *hit = walk(n.children, xf)) return hit;
+            }
+            return nullptr;
+        };
+        return walk(sym->nodes, QTransform());
+    }
+    void stampAt(QPointF c, bool erase) {
+        Node *n = win->selectedNode();
+        if (!n || n->type != "stamp") {
+            win->setStatus("select a stamp layer (Symbol > Stamp layer)");
+            return;
+        }
+        bool ok = false;
+        QPointF local = (win->selectedParentXf() * n->transform()).inverted(&ok).map(c);
+        if (!ok) return;
+        int cx = int(std::floor(local.x() / qMax(1.0, n->gridW)));
+        int cy = int(std::floor(local.y() / qMax(1.0, n->gridH)));
+        if (stampPlace(*n, cx, cy, erase)) {
+            win->touch();
+            refreshItems();
+        }
+    }
     void mousePressEvent(QMouseEvent *e) override {
         lastPos = e->position();
         dragStart = e->position();
         QPointF c = toCanvas(e->position());
         if (e->button() == Qt::MiddleButton) { panning = true; return; }
+        if (e->button() == Qt::RightButton && win->tool == TStamp) {
+            win->snapshot();
+            stampAt(c, true);
+            return;
+        }
         if (e->button() != Qt::LeftButton) return;
         if (win->tool == TPicker) {
             QImage img = renderSymbolCpu(win->doc(), *win->viewSym());
             QPoint pt = c.toPoint();
             if (img.rect().contains(pt)) { win->color = img.pixelColor(pt); win->wsChanged(); }
+            return;
+        }
+        if (!win->pendingPlaceSymbolId.isEmpty()) {
+            QString sid = win->pendingPlaceSymbolId;
+            win->pendingPlaceSymbolId.clear();
+            win->snapshot();
+            QString err, iid;
+            if (placeInstance(win->doc(), *win->viewSym(), sid, c.x(), c.y(), "", &err, &iid)) {
+                win->selected = iid;
+                win->wsChanged();
+            } else {
+                win->session().undoStack.removeLast();
+                QMessageBox::warning(win, "photon-paint", err);
+            }
+            win->refreshAll();
+            return;
+        }
+        if (win->tool == TMarker) {
+            QString nid; int midx = -1;
+            if (Marker *m = markerAt(c, &nid, &midx)) {
+                win->snapshot();
+                dragMarkerNodeId = nid;
+                dragMarkerIndex = midx;
+                dragMarkerStartXY = {m->x, m->y};
+                markerDragging = true;
+                markerStartCanvas = c;
+                win->selected = nid;
+                win->refreshAll();
+                return;
+            }
+            markerDragging = true;
+            dragMarkerNodeId.clear();
+            dragMarkerIndex = -1;
+            markerStartCanvas = c;
+            return;
+        }
+        if (win->tool == TStamp) {
+            Node *sel = win->selectedNode();
+            if (!sel || sel->type != "stamp") {
+                win->setStatus("select a stamp layer (Library right-click: New stamp layer)");
+                return;
+            }
+            win->snapshot();
+            stampPainting = true;
+            stampAt(c, e->modifiers() & Qt::AltModifier);
             return;
         }
         if (win->tool == TBrush || win->tool == TEraser) {
@@ -701,6 +882,22 @@ protected:
             update();
             return;
         }
+        if (stampPainting) {
+            stampAt(toCanvas(e->position()), e->modifiers() & Qt::AltModifier);
+            return;
+        }
+        if (markerDragging && dragMarkerIndex >= 0) {
+            Node *holder = findNode(*win->viewSym(), dragMarkerNodeId);
+            if (holder && dragMarkerIndex < holder->markers.size()) {
+                QPointF delta = (e->position() - dragStart) / zoom;
+                holder->markers[dragMarkerIndex].x = dragMarkerStartXY.x() + delta.x();
+                holder->markers[dragMarkerIndex].y = dragMarkerStartXY.y() + delta.y();
+                win->touch();
+                refreshItems();
+            }
+            return;
+        }
+        if (markerDragging) { update(); return; }
         if (painting) { paintAt(toCanvas(e->position())); return; }
         if (dragging) {
             Node *n = win->selectedNode();
@@ -721,13 +918,57 @@ protected:
             refreshItems();
         }
     }
-    void mouseReleaseEvent(QMouseEvent *) override {
+    void mouseReleaseEvent(QMouseEvent *e) override {
+        if (markerDragging && dragMarkerIndex < 0) {
+            QPointF c = toCanvas(e->position());
+            QRectF r = QRectF(markerStartCanvas, c).normalized();
+            bool isBox = r.width() > 4 / zoom && r.height() > 4 / zoom;
+            win->snapshot();
+            Node *holder = markerHolder(true);
+            Marker m;
+            m.id = newId();
+            m.type = isBox ? "box" : "point";
+            bool hasOrigin = false;
+            for (auto &x : holder->markers) if (x.name == "origin") hasOrigin = true;
+            m.name = !isBox && !hasOrigin ? "origin"
+                     : (isBox ? "box" : "marker") + QString::number(holder->markers.size() + 1);
+            bool ok = false;
+            QTransform inv = holder->transform().inverted(&ok);
+            QPointF tl = ok ? inv.map(r.topLeft()) : r.topLeft();
+            m.x = tl.x(); m.y = tl.y();
+            if (isBox) { m.w = r.width(); m.h = r.height(); }
+            holder->markers.append(m);
+            win->selected = holder->id;
+            win->showMarkers = true;
+            win->wsChanged();
+            win->refreshAll();
+        }
         dragging = panning = painting = false;
+        markerDragging = stampPainting = false;
+        dragMarkerIndex = -1;
     }
     void dragEnterEvent(QDragEnterEvent *e) override {
-        if (e->mimeData()->hasUrls()) e->acceptProposedAction();
+        if (e->mimeData()->hasUrls() ||
+            e->mimeData()->text().startsWith("photon-symbol:"))
+            e->acceptProposedAction();
     }
     void dropEvent(QDropEvent *e) override {
+        if (e->mimeData()->text().startsWith("photon-symbol:")) {
+            QString sid = e->mimeData()->text().mid(14);
+            QPointF c = toCanvas(e->position());
+            win->snapshot();
+            QString err, iid;
+            if (placeInstance(win->doc(), *win->viewSym(), sid, c.x(), c.y(), "", &err, &iid)) {
+                win->selected = iid;
+                win->wsChanged();
+            } else {
+                win->session().undoStack.removeLast();
+                QMessageBox::warning(win, "photon-paint", err);
+            }
+            win->refreshAll();
+            e->acceptProposedAction();
+            return;
+        }
         QStringList docs, imgs;
         for (auto &url : e->mimeData()->urls()) {
             QString path = url.toLocalFile();
@@ -978,6 +1219,14 @@ void MainWin::keyPressEvent(QKeyEvent *e) {
     case Qt::Key_G: setTool(TFill); break;
     case Qt::Key_I: setTool(TPicker); break;
     case Qt::Key_F: canvas->fit(); break;
+    case Qt::Key_F8: convertSelectedToSymbol(); break;
+    case Qt::Key_M: setTool(TMarker); break;
+    case Qt::Key_S: setTool(TStamp); break;
+    case Qt::Key_Escape:
+        pendingPlaceSymbolId.clear();
+        if (playTimer->isActive()) playToggle();
+        setStatus("");
+        break;
     case Qt::Key_Comma:
     case Qt::Key_Period:
         tab().ws.clipFrame += e->key() == Qt::Key_Period ? 1 : -1;
@@ -1068,10 +1317,487 @@ void MainWin::dropLayers(const QStringList &ids, int row, int where) {
     touch();
     refreshAll();
 }
+QString MainWin::librarySymbolId() {
+    if (!libraryList || !libraryList->currentItem()) return {};
+    return libraryList->currentItem()->data(Qt::UserRole).toString();
+}
+void MainWin::refreshLibrary() {
+    if (!libraryList) return;
+    QString keep = librarySymbolId();
+    QString filter = librarySearch ? librarySearch->text().trimmed().toLower() : QString();
+    libraryList->blockSignals(true);
+    libraryList->clear();
+    for (auto &sym : doc().symbols) {
+        if (!filter.isEmpty() && !sym.name.toLower().contains(filter)) continue;
+        int count = symbolInstanceCount(doc(), sym.id);
+        QString label = QString("%1  %2x%3  ×%4%5")
+                            .arg(sym.name).arg(sym.w).arg(sym.h).arg(count)
+                            .arg(sym.id == doc().rootId ? "  [root]" : "");
+        auto *item = new QListWidgetItem(label, libraryList);
+        item->setData(Qt::UserRole, sym.id);
+        item->setToolTip("Double-click: open tab. Drag to canvas or Place: instance");
+        QString key = sym.id + "|" +
+                      sha256Hex(QJsonDocument(sym.toJson()).toJson(QJsonDocument::Compact));
+        auto it = thumbCache.find(key);
+        if (it == thumbCache.end()) {
+            double scale = qMin(44.0 / qMax(1, sym.w), 44.0 / qMax(1, sym.h));
+            QImage img = renderSymbolCpu(doc(), sym, qMin(1.0, scale));
+            QPixmap pm = QPixmap::fromImage(img);
+            if (thumbCache.size() > 64) thumbCache.clear();
+            thumbCache[key] = pm;
+            it = thumbCache.find(key);
+        }
+        item->setIcon(QIcon(it.value()));
+        if (sym.id == keep) libraryList->setCurrentItem(item);
+    }
+    if (!libraryList->currentItem() && libraryList->count())
+        libraryList->setCurrentRow(0);
+    libraryList->blockSignals(false);
+}
+void MainWin::refreshMarkers() {
+    if (!markerList) return;
+    markerList->blockSignals(true);
+    markerList->clear();
+    std::function<void(const QVector<Node> &)> walk = [&](const QVector<Node> &nodes) {
+        for (auto &n : nodes) {
+            for (auto &m : n.markers) {
+                auto *item = new QListWidgetItem(
+                    QString("%1 [%2] %3,%4").arg(m.name, m.type)
+                        .arg(int(m.x)).arg(int(m.y)), markerList);
+                item->setData(Qt::UserRole, m.id);
+                item->setData(Qt::UserRole + 1, n.id);
+            }
+            walk(n.children);
+        }
+    };
+    if (Symbol *s = viewSym()) walk(s->nodes);
+    markerList->blockSignals(false);
+}
+void MainWin::refreshInstanceProps() {
+    if (!instanceBox || !instanceLayout) return;
+    QLayoutItem *child;
+    while ((child = instanceLayout->takeAt(0)) != nullptr) {
+        if (child->widget()) {
+            child->widget()->hide();
+            child->widget()->setParent(nullptr);
+            child->widget()->deleteLater();
+        }
+        if (child->layout()) {
+            QLayoutItem *sub;
+            while ((sub = child->layout()->takeAt(0)) != nullptr) {
+                if (sub->widget()) {
+                    sub->widget()->hide();
+                    sub->widget()->setParent(nullptr);
+                    sub->widget()->deleteLater();
+                }
+                delete sub;
+            }
+        }
+        delete child;
+    }
+    Node *n = selectedNode();
+    bool isInst = n && (n->type == "instance" || n->type == "stamp");
+    instanceBox->setVisible(isInst);
+    if (!isInst) return;
+    const Symbol *target = doc().symbol(n->symbolId);
+    auto *title = new QLabel(QString("%1: %2").arg(n->type, target ? target->name : "?"),
+                             instanceBox);
+    instanceLayout->addWidget(title);
+    if (n->type == "instance" && target && !target->clips.isEmpty()) {
+        auto *row = new QHBoxLayout();
+        auto *clipCombo = new QComboBox(instanceBox);
+        clipCombo->addItem("clip: none", "");
+        for (auto &c : target->clips) clipCombo->addItem("clip: " + c.name, c.name);
+        clipCombo->setCurrentIndex(qMax(0, clipCombo->findData(n->clipName)));
+        QString nid = n->id;
+        connect(clipCombo, &QComboBox::currentIndexChanged, this, [this, nid, clipCombo](int i) {
+            if (Node *node = findNode(*viewSym(), nid)) {
+                node->clipName = clipCombo->itemData(i).toString();
+                node->clipFrame = 0;
+                touch();
+                canvas->refreshItems();
+            }
+        });
+        row->addWidget(clipCombo, 1);
+        auto *frameSpin = new QSpinBox(instanceBox);
+        frameSpin->setRange(0, 999);
+        frameSpin->setValue(n->clipFrame);
+        frameSpin->setToolTip("Clip frame");
+        connect(frameSpin, &QSpinBox::valueChanged, this, [this, nid](int v) {
+            if (Node *node = findNode(*viewSym(), nid)) {
+                node->clipFrame = v;
+                touch();
+                canvas->refreshItems();
+            }
+        });
+        row->addWidget(frameSpin);
+        auto *playBtn = new QPushButton(playTimer->isActive() ? "Pause" : "Play", instanceBox);
+        connect(playBtn, &QPushButton::clicked, this, [this]() { playToggle(); });
+        row->addWidget(playBtn);
+        instanceLayout->addLayout(row);
+    }
+    if (target)
+        for (auto &g : target->variantGroups) {
+            auto *combo = new QComboBox(instanceBox);
+            combo->addItem(g.name + ": default (" + g.def + ")", "");
+            for (auto &opt : g.options) combo->addItem(g.name + "=" + opt, opt);
+            combo->setCurrentIndex(qMax(0, combo->findData(n->variantChoices.value(g.name))));
+            QString nid = n->id, gname = g.name;
+            connect(combo, &QComboBox::currentIndexChanged, this,
+                    [this, nid, gname, combo](int i) {
+                        if (Node *node = findNode(*viewSym(), nid)) {
+                            QString v = combo->itemData(i).toString();
+                            if (v.isEmpty()) node->variantChoices.remove(gname);
+                            else node->variantChoices[gname] = v;
+                            touch();
+                            canvas->refreshItems();
+                        }
+                    });
+            instanceLayout->addWidget(combo);
+        }
+    if (n->type == "stamp") {
+        auto *row = new QHBoxLayout();
+        row->addWidget(new QLabel("Grid", instanceBox));
+        QString nid = n->id;
+        for (int axis = 0; axis < 2; axis++) {
+            auto *spin = new QSpinBox(instanceBox);
+            spin->setRange(1, 4096);
+            spin->setValue(int(axis ? n->gridH : n->gridW));
+            connect(spin, &QSpinBox::valueChanged, this, [this, nid, axis](int v) {
+                if (Node *node = findNode(*viewSym(), nid)) {
+                    if (axis) node->gridH = v; else node->gridW = v;
+                    touch();
+                    canvas->refreshItems();
+                }
+            });
+            row->addWidget(spin);
+        }
+        instanceLayout->addLayout(row);
+    }
+    auto *row = new QHBoxLayout();
+    auto *editBtn = new QPushButton("Edit symbol", instanceBox);
+    connect(editBtn, &QPushButton::clicked, this, [this]() {
+        if (Node *node = selectedNode()) openSymbolTab(node->symbolId);
+    });
+    row->addWidget(editBtn);
+    auto *swapBtn = new QPushButton("Swap…", instanceBox);
+    connect(swapBtn, &QPushButton::clicked, this, [this]() { swapSelectedDialog(); });
+    row->addWidget(swapBtn);
+    if (n->type == "instance") {
+        auto *breakBtn = new QPushButton("Break apart", instanceBox);
+        connect(breakBtn, &QPushButton::clicked, this, [this]() { breakApartSelected(); });
+        row->addWidget(breakBtn);
+    }
+    instanceLayout->addLayout(row);
+}
+void MainWin::convertSelectedToSymbol() {
+    QStringList ids;
+    for (auto *item : layerList->selectedItems()) ids.append(item->data(Qt::UserRole).toString());
+    if (ids.isEmpty() && !selected.isEmpty()) ids.append(selected);
+    if (ids.isEmpty()) { setStatus("select layer(s) to convert"); return; }
+    Node *first = findNode(*viewSym(), ids[0]);
+    bool ok = false;
+    QString name = QInputDialog::getText(this, "Convert to symbol", "Name",
+                                         QLineEdit::Normal, first ? first->name : "symbol", &ok);
+    if (!ok || name.trimmed().isEmpty()) return;
+    bool wasDirty = session().dirty;
+    snapshot();
+    QString err, sid, iid;
+    if (!convertToSymbol(doc(), *viewSym(), ids, name, &err, &sid, &iid)) {
+        session().undoStack.removeLast();
+        session().dirty = wasDirty;
+        refreshTabLabels();
+        QMessageBox::warning(this, "photon-paint", err);
+        return;
+    }
+    selected = iid;
+    wsChanged();
+    refreshAll();
+    const Symbol *s = doc().symbol(sid);
+    setStatus(QString("symbol %1 %2x%3 (origin = selection bounds top-left)")
+                  .arg(s ? s->name : name).arg(s ? s->w : 0).arg(s ? s->h : 0));
+}
+void MainWin::newSymbolDialog() {
+    QDialog dlg(this);
+    dlg.setWindowTitle("New symbol");
+    auto *form = new QFormLayout(&dlg);
+    auto *nameEdit = new QLineEdit(uniqueSymbolName(doc(), "symbol"), &dlg);
+    auto *sizeEdit = new QLineEdit("256x256", &dlg);
+    form->addRow("Name", nameEdit);
+    form->addRow("Size", sizeEdit);
+    auto *btns = new QHBoxLayout();
+    auto *okBtn = new QPushButton("Create", &dlg);
+    auto *cancelBtn = new QPushButton("Cancel", &dlg);
+    btns->addWidget(okBtn); btns->addWidget(cancelBtn);
+    form->addRow(btns);
+    connect(okBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
+    connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+    if (dlg.exec() != QDialog::Accepted) return;
+    auto parts = sizeEdit->text().split('x');
+    int w = parts.value(0).toInt(), h = parts.value(1).toInt();
+    if (w <= 0 || h <= 0) { QMessageBox::warning(this, "photon-paint", "bad size"); return; }
+    snapshot();
+    Symbol *s = createSymbol(doc(), nameEdit->text(), w, h);
+    QString sid = s->id;
+    refreshAll();
+    openSymbolTab(sid);
+}
+void MainWin::placeLibrarySymbol() {
+    QString sid = librarySymbolId();
+    if (sid.isEmpty()) { setStatus("select a symbol in the library"); return; }
+    pendingPlaceSymbolId = sid;
+    setStatus("click canvas to place instance (Esc cancels)");
+    canvas->setFocus();
+}
+void MainWin::duplicateLibrarySymbol() {
+    QString sid = librarySymbolId();
+    if (sid.isEmpty()) return;
+    snapshot();
+    Symbol *copy = duplicateSymbol(doc(), sid);
+    if (!copy) { session().undoStack.removeLast(); return; }
+    QString cid = copy->id;
+    refreshAll();
+    for (int i = 0; i < libraryList->count(); i++)
+        if (libraryList->item(i)->data(Qt::UserRole).toString() == cid)
+            libraryList->setCurrentRow(i);
+}
+void MainWin::deleteLibrarySymbol() {
+    QString sid = librarySymbolId();
+    const Symbol *s = doc().symbol(sid);
+    if (!s) return;
+    int count = symbolInstanceCount(doc(), sid);
+    bool deleteInstances = false;
+    if (count > 0) {
+        auto btn = QMessageBox::question(
+            this, "Delete symbol",
+            QString("%1 has %2 instance(s). Delete symbol and its instances?")
+                .arg(s->name).arg(count),
+            QMessageBox::Yes | QMessageBox::No);
+        if (btn != QMessageBox::Yes) return;
+        deleteInstances = true;
+    }
+    snapshot();
+    QString err;
+    if (!deleteSymbol(doc(), sid, deleteInstances, &err)) {
+        session().undoStack.removeLast();
+        QMessageBox::warning(this, "photon-paint", err);
+        return;
+    }
+    // close symbol tabs viewing the deleted symbol (same session)
+    auto sess = tab().s;
+    for (int i = tabs.size() - 1; i >= 0; i--) {
+        int sessionTabs = 0;
+        for (auto &t : tabs) if (t.s == sess) sessionTabs++;
+        if (tabs[i].s == sess && tabs[i].symbolId == sid && sessionTabs > 1)
+            closeTab(i);
+    }
+    refreshAll();
+}
+void MainWin::renameLibrarySymbol() {
+    QString sid = librarySymbolId();
+    const Symbol *s = doc().symbol(sid);
+    if (!s) return;
+    bool ok = false;
+    QString name = QInputDialog::getText(this, "Rename symbol", "Name",
+                                         QLineEdit::Normal, s->name, &ok);
+    if (!ok || name.trimmed().isEmpty()) return;
+    snapshot();
+    QString err;
+    if (!renameSymbol(doc(), sid, name, &err)) {
+        session().undoStack.removeLast();
+        QMessageBox::warning(this, "photon-paint", err);
+        return;
+    }
+    refreshAll();
+}
+void MainWin::exportLibrarySymbol() {
+    QString sid = librarySymbolId();
+    const Symbol *s = doc().symbol(sid);
+    if (!s) return;
+    QString path = QFileDialog::getSaveFileName(this, "Export symbol", s->name + ".png",
+                                                "PNG (*.png);;WebP (*.webp)");
+    if (path.isEmpty()) return;
+    QImage img = renderSymbolCpu(doc(), *s);
+    QString err;
+    if (!saveImageFile(img, path, 90, &err)) QMessageBox::warning(this, "photon-paint", err);
+    else setStatus("exported " + path);
+}
+void MainWin::breakApartSelected() {
+    Node *n = selectedNode();
+    if (!n || n->type != "instance") { setStatus("select an instance"); return; }
+    bool wasDirty = session().dirty;
+    snapshot();
+    QString err, gid;
+    if (!breakApartInstance(doc(), *viewSym(), n->id, &err, &gid)) {
+        session().undoStack.removeLast();
+        session().dirty = wasDirty;
+        refreshTabLabels();
+        QMessageBox::warning(this, "photon-paint", err);
+        return;
+    }
+    selected = gid;
+    wsChanged();
+    refreshAll();
+}
+void MainWin::swapSelectedDialog() {
+    Node *n = selectedNode();
+    if (!n || (n->type != "instance" && n->type != "stamp")) {
+        setStatus("select an instance");
+        return;
+    }
+    QStringList names;
+    for (auto &s : doc().symbols) names.append(s.name);
+    bool ok = false;
+    QString name = QInputDialog::getItem(this, "Swap symbol", "Symbol", names, 0, false, &ok);
+    if (!ok) return;
+    Symbol *target = doc().symbolByName(name);
+    if (!target) return;
+    bool wasDirty = session().dirty;
+    snapshot();
+    QString err;
+    if (!swapInstanceSymbol(doc(), *viewSym(), n->id, target->id, &err)) {
+        session().undoStack.removeLast();
+        session().dirty = wasDirty;
+        refreshTabLabels();
+        QMessageBox::warning(this, "photon-paint", err);
+        return;
+    }
+    refreshAll();
+}
+void MainWin::variantGroupDialog() {
+    Symbol *sym = viewSym();
+    QDialog dlg(this);
+    dlg.setWindowTitle("Variant group");
+    auto *form = new QFormLayout(&dlg);
+    auto *nameEdit = new QLineEdit(sym->variantGroups.isEmpty() ? "outfit"
+                                                                : sym->variantGroups[0].name, &dlg);
+    auto *optsEdit = new QLineEdit("none,hat", &dlg);
+    auto *defEdit = new QLineEdit("none", &dlg);
+    if (!sym->variantGroups.isEmpty()) {
+        optsEdit->setText(sym->variantGroups[0].options.join(","));
+        defEdit->setText(sym->variantGroups[0].def);
+    }
+    form->addRow("Group", nameEdit);
+    form->addRow("Options", optsEdit);
+    form->addRow("Default", defEdit);
+    auto *btns = new QHBoxLayout();
+    auto *okBtn = new QPushButton("Save", &dlg);
+    auto *cancelBtn = new QPushButton("Cancel", &dlg);
+    btns->addWidget(okBtn); btns->addWidget(cancelBtn);
+    form->addRow(btns);
+    connect(okBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
+    connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+    if (dlg.exec() != QDialog::Accepted) return;
+    VariantGroup g;
+    g.name = nameEdit->text().trimmed();
+    g.options = optsEdit->text().split(',', Qt::SkipEmptyParts);
+    for (auto &o : g.options) o = o.trimmed();
+    g.def = defEdit->text().trimmed();
+    snapshot();
+    QString err;
+    if (!upsertVariantGroup(*viewSym(), g, &err)) {
+        session().undoStack.removeLast();
+        QMessageBox::warning(this, "photon-paint", err);
+        return;
+    }
+    refreshAll();
+}
+void MainWin::assignVariantDialog() {
+    Node *n = selectedNode();
+    Symbol *sym = viewSym();
+    if (!n) { setStatus("select a layer/group"); return; }
+    if (sym->variantGroups.isEmpty()) { setStatus("create a variant group first"); return; }
+    QStringList choices{"(none)"};
+    for (auto &g : sym->variantGroups)
+        for (auto &o : g.options) choices.append(g.name + "=" + o);
+    bool ok = false;
+    QString pick = QInputDialog::getItem(this, "Assign variant", "Variant", choices, 0, false, &ok);
+    if (!ok) return;
+    snapshot();
+    n = selectedNode();
+    if (pick == "(none)") { n->variantGroup.clear(); n->variantOption.clear(); }
+    else {
+        auto parts = pick.split('=');
+        n->variantGroup = parts[0];
+        n->variantOption = parts.value(1);
+    }
+    refreshAll();
+}
+void MainWin::clipDialog() {
+    Symbol *sym = viewSym();
+    QDialog dlg(this);
+    dlg.setWindowTitle("Clip");
+    auto *form = new QFormLayout(&dlg);
+    Clip base = sym->clips.isEmpty() ? Clip{"idle", 0, 3, 8, "loop"} : sym->clips[0];
+    auto *nameEdit = new QLineEdit(base.name, &dlg);
+    auto *startSpin = new QSpinBox(&dlg); startSpin->setRange(0, 9999); startSpin->setValue(base.start);
+    auto *endSpin = new QSpinBox(&dlg); endSpin->setRange(0, 9999); endSpin->setValue(base.end);
+    auto *fpsSpin = new QDoubleSpinBox(&dlg); fpsSpin->setRange(0.1, 240); fpsSpin->setValue(base.fps);
+    auto *modeBox = new QComboBox(&dlg);
+    modeBox->addItems({"loop", "pingpong", "once"});
+    modeBox->setCurrentText(base.mode);
+    form->addRow("Name", nameEdit);
+    form->addRow("Start", startSpin);
+    form->addRow("End", endSpin);
+    form->addRow("FPS", fpsSpin);
+    form->addRow("Mode", modeBox);
+    auto *btns = new QHBoxLayout();
+    auto *okBtn = new QPushButton("Save", &dlg);
+    auto *cancelBtn = new QPushButton("Cancel", &dlg);
+    btns->addWidget(okBtn); btns->addWidget(cancelBtn);
+    form->addRow(btns);
+    connect(okBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
+    connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+    if (dlg.exec() != QDialog::Accepted) return;
+    Clip c{nameEdit->text().trimmed(), startSpin->value(), endSpin->value(),
+           fpsSpin->value(), modeBox->currentText()};
+    snapshot();
+    QString err;
+    if (!upsertClip(*viewSym(), c, &err)) {
+        session().undoStack.removeLast();
+        QMessageBox::warning(this, "photon-paint", err);
+        return;
+    }
+    tab().ws.clipName = c.name;
+    tab().ws.clipFrame = 0;
+    wsChanged();
+    refreshAll();
+}
+void MainWin::playStep() {
+    Node *n = selectedNode();
+    if (n && n->type == "instance" && !n->clipName.isEmpty()) {
+        n->clipFrame++;
+        touch();
+    } else {
+        tab().ws.clipFrame++;
+        wsChanged();
+    }
+    canvas->refreshItems();
+    refreshInstanceProps();
+}
+void MainWin::playToggle() {
+    if (playTimer->isActive()) {
+        playTimer->stop();
+        refreshInstanceProps();
+        return;
+    }
+    double fps = 12;
+    Node *n = selectedNode();
+    const Symbol *target = n ? doc().symbol(n->symbolId) : viewSym();
+    QString clipName = n && !n->clipName.isEmpty() ? n->clipName : tab().ws.clipName;
+    if (target)
+        for (auto &c : target->clips) if (c.name == clipName) fps = c.fps;
+    if (clipName.isEmpty()) { setStatus("pick a clip first"); return; }
+    playTimer->start(qMax(16, int(1000.0 / fps)));
+    refreshInstanceProps();
+}
 void MainWin::refreshAll() {
     refreshLayers();
     refreshFilters();
     refreshCombos();
+    refreshLibrary();
+    refreshInstanceProps();
+    refreshMarkers();
     refreshTabLabels();
     if (canvas) canvas->refreshItems();
 }
@@ -1221,7 +1947,7 @@ int runGui(const GuiOptions &opts) {
                      });
 
     auto *side = new QWidget(&win);
-    side->setFixedWidth(260);
+    side->setFixedWidth(300);
     auto *sv = new QVBoxLayout(side);
     sv->setContentsMargins(6, 6, 6, 6);
     sv->setSpacing(4);
@@ -1229,7 +1955,9 @@ int runGui(const GuiOptions &opts) {
     struct ToolBtn { QString label; Tool tool; QString tip; };
     for (auto tb : QVector<ToolBtn>{{"Move", TMove, "V drag move, Shift scale, Alt rotate. Double-click instance opens symbol"},
                                     {"Brush", TBrush, "B"}, {"Erase", TEraser, "E"},
-                                    {"Fill", TFill, "G"}, {"Pick", TPicker, "I"}}) {
+                                    {"Fill", TFill, "G"}, {"Pick", TPicker, "I"},
+                                    {"Mark", TMarker, "M click point, drag box, drag marker moves"},
+                                    {"Stamp", TStamp, "S click/drag cells, Alt/right-click erases"}}) {
         auto *b = new QPushButton(tb.label, side);
         b->setToolTip(tb.tip);
         b->setCheckable(true);
@@ -1372,6 +2100,106 @@ int runGui(const GuiOptions &opts) {
     QObject::connect(ungroupBtn, &QPushButton::clicked, &win, [&win]() { win.ungroupSelected(); });
     groupBtns->addWidget(ungroupBtn);
     sv->addLayout(groupBtns);
+    auto *symbolBtns = new QHBoxLayout();
+    auto *toSymbolBtn = new QPushButton("To Symbol", side);
+    toSymbolBtn->setToolTip("Convert selected layer(s)/group to symbol (F8)");
+    QObject::connect(toSymbolBtn, &QPushButton::clicked, &win,
+                     [&win]() { win.convertSelectedToSymbol(); });
+    symbolBtns->addWidget(toSymbolBtn);
+    auto *newSymbolBtn = new QPushButton("New Symbol", side);
+    newSymbolBtn->setToolTip("Empty symbol, opens in its own tab");
+    QObject::connect(newSymbolBtn, &QPushButton::clicked, &win,
+                     [&win]() { win.newSymbolDialog(); });
+    symbolBtns->addWidget(newSymbolBtn);
+    sv->addLayout(symbolBtns);
+    sv->addWidget(new QLabel("Library", side));
+    win.librarySearch = new QLineEdit(side);
+    win.librarySearch->setPlaceholderText("filter symbols");
+    QObject::connect(win.librarySearch, &QLineEdit::textChanged, &win,
+                     [&win]() { win.refreshLibrary(); });
+    sv->addWidget(win.librarySearch);
+    win.libraryList = new LibraryList(side);
+    win.libraryList->setMaximumHeight(150);
+    win.libraryList->setToolTip("Double-click: symbol tab. Drag to canvas: place instance");
+    sv->addWidget(win.libraryList);
+    QObject::connect(win.libraryList, &QListWidget::itemDoubleClicked, &win,
+                     [&win](QListWidgetItem *item) {
+                         win.openSymbolTab(item->data(Qt::UserRole).toString());
+                     });
+    win.libraryList->setContextMenuPolicy(Qt::CustomContextMenu);
+    QObject::connect(win.libraryList, &QListWidget::customContextMenuRequested, &win,
+                     [&win](const QPoint &pos) {
+                         if (auto *item = win.libraryList->itemAt(pos))
+                             win.libraryList->setCurrentItem(item);
+                         QMenu menu(&win);
+                         menu.addAction("Open symbol tab", &win, [&win]() {
+                             win.openSymbolTab(win.librarySymbolId());
+                         });
+                         menu.addAction("Place instance…", &win,
+                                        [&win]() { win.placeLibrarySymbol(); });
+                         menu.addAction("New stamp layer", &win, [&win]() {
+                             QString sid = win.librarySymbolId();
+                             const Symbol *t = win.doc().symbol(sid);
+                             if (!t) return;
+                             win.snapshot();
+                             QString err;
+                             if (!canContain(win.doc(), win.viewSym()->id, sid, &err)) {
+                                 win.session().undoStack.removeLast();
+                                 QMessageBox::warning(&win, "photon-paint",
+                                                      "recursion rejected: " + err);
+                                 return;
+                             }
+                             Node n; n.id = newId(); n.type = "stamp";
+                             n.name = t->name + " stamps"; n.symbolId = sid;
+                             win.viewSym()->nodes.append(n);
+                             win.selected = n.id;
+                             win.tool = TStamp;
+                             for (auto *b : win.toolBtns)
+                                 b->setChecked(b->property("tool").toInt() == win.tool);
+                             win.wsChanged();
+                             win.refreshAll();
+                             win.setStatus("stamp: click/drag cells, Alt/right-click erases");
+                         });
+                         menu.addAction("Rename…", &win, [&win]() { win.renameLibrarySymbol(); });
+                         menu.addAction("Duplicate symbol", &win,
+                                        [&win]() { win.duplicateLibrarySymbol(); });
+                         menu.addAction("Export symbol…", &win,
+                                        [&win]() { win.exportLibrarySymbol(); });
+                         menu.addAction("Delete symbol", &win,
+                                        [&win]() { win.deleteLibrarySymbol(); });
+                         menu.exec(win.libraryList->mapToGlobal(pos));
+                     });
+    auto *libBtns = new QHBoxLayout();
+    auto libBtn = [&](const QString &label, const QString &tip, auto fn) {
+        auto *b = new QPushButton(label, side);
+        b->setToolTip(tip);
+        QObject::connect(b, &QPushButton::clicked, &win, fn);
+        libBtns->addWidget(b);
+    };
+    libBtn("Place", "Place instance: then click canvas", [&win]() { win.placeLibrarySymbol(); });
+    libBtn("Dup", "Duplicate symbol (shared tiles/blobs)", [&win]() { win.duplicateLibrarySymbol(); });
+    libBtn("Rename", "Rename symbol", [&win]() { win.renameLibrarySymbol(); });
+    libBtn("Del", "Delete symbol", [&win]() { win.deleteLibrarySymbol(); });
+    sv->addLayout(libBtns);
+    win.instanceBox = new QWidget(side);
+    win.instanceLayout = new QVBoxLayout(win.instanceBox);
+    win.instanceLayout->setContentsMargins(0, 0, 0, 0);
+    win.instanceLayout->setSpacing(4);
+    sv->addWidget(win.instanceBox);
+    auto *varBtns = new QHBoxLayout();
+    auto varBtn = [&](const QString &label, const QString &tip, auto fn) {
+        auto *b = new QPushButton(label, side);
+        b->setToolTip(tip);
+        QObject::connect(b, &QPushButton::clicked, &win, fn);
+        varBtns->addWidget(b);
+    };
+    varBtn("Variant…", "Create/edit variant group in this symbol",
+           [&win]() { win.variantGroupDialog(); });
+    varBtn("Assign", "Assign selected layer/group to variant option",
+           [&win]() { win.assignVariantDialog(); });
+    varBtn("Clip…", "Create/edit clip in this symbol", [&win]() { win.clipDialog(); });
+    varBtn("Play", "Play clip preview", [&win]() { win.playToggle(); });
+    sv->addLayout(varBtns);
 
     auto *form = new QFormLayout();
     win.blendBox = new QComboBox(side);
@@ -1533,6 +2361,14 @@ int runGui(const GuiOptions &opts) {
                                     win.refreshAll();
                                 });
                         }
+                        menu.addAction("Convert to Symbol (F8)", &win,
+                                       [&win]() { win.convertSelectedToSymbol(); });
+                        if (n && n->type == "instance") {
+                            menu.addAction("Swap symbol…", &win,
+                                           [&win]() { win.swapSelectedDialog(); });
+                            menu.addAction("Break apart", &win,
+                                           [&win]() { win.breakApartSelected(); });
+                        }
                         menu.addAction("Group", &win, [&win]() { win.groupSelected(); });
                          if (n && n->type == "group")
                              menu.addAction("Ungroup", &win, [&win]() { win.ungroupSelected(); });
@@ -1623,6 +2459,19 @@ int runGui(const GuiOptions &opts) {
         win.canvas->update();
     });
     sv->addWidget(win.markerCheck);
+    win.markerList = new QListWidget(side);
+    win.markerList->setMaximumHeight(72);
+    win.markerList->setToolTip("Markers in this symbol (Mark tool: click point, drag box)");
+    sv->addWidget(win.markerList);
+    auto *delMarkerBtn = new QPushButton("Delete marker", side);
+    QObject::connect(delMarkerBtn, &QPushButton::clicked, &win, [&win]() {
+        auto *item = win.markerList->currentItem();
+        if (!item) return;
+        win.snapshot();
+        deleteMarker(*win.viewSym(), item->data(Qt::UserRole).toString());
+        win.refreshAll();
+    });
+    sv->addWidget(delMarkerBtn);
     layout->addWidget(side);
     win.setCentralWidget(central);
 
@@ -1729,6 +2578,32 @@ int runGui(const GuiOptions &opts) {
                         [&win]() { win.groupSelected(); });
     editMenu->addAction("Ungroup", QKeySequence("Ctrl+Shift+G"), &win,
                         [&win]() { win.ungroupSelected(); });
+    auto *symbolMenu = win.menuBar()->addMenu("Symbol");
+    symbolMenu->addAction("Convert to Symbol", QKeySequence("F8"), &win,
+                          [&win]() { win.convertSelectedToSymbol(); });
+    symbolMenu->addAction("New Symbol…", &win, [&win]() { win.newSymbolDialog(); });
+    symbolMenu->addAction("Place Instance…", &win, [&win]() { win.placeLibrarySymbol(); });
+    symbolMenu->addAction("Edit Symbol", &win, [&win]() {
+        if (Node *n = win.selectedNode(); n && !n->symbolId.isEmpty())
+            win.openSymbolTab(n->symbolId);
+        else win.openSymbolTab(win.librarySymbolId());
+    });
+    symbolMenu->addAction("Swap Symbol…", &win, [&win]() { win.swapSelectedDialog(); });
+    symbolMenu->addAction("Break Apart", &win, [&win]() { win.breakApartSelected(); });
+    symbolMenu->addSeparator();
+    symbolMenu->addAction("Variant Group…", &win, [&win]() { win.variantGroupDialog(); });
+    symbolMenu->addAction("Assign Variant…", &win, [&win]() { win.assignVariantDialog(); });
+    symbolMenu->addAction("Clip…", &win, [&win]() { win.clipDialog(); });
+    symbolMenu->addAction("Play/Pause Clip", &win, [&win]() { win.playToggle(); });
+    symbolMenu->addSeparator();
+    symbolMenu->addAction("Duplicate Library Symbol", &win,
+                          [&win]() { win.duplicateLibrarySymbol(); });
+    symbolMenu->addAction("Rename Library Symbol…", &win,
+                          [&win]() { win.renameLibrarySymbol(); });
+    symbolMenu->addAction("Export Library Symbol…", &win,
+                          [&win]() { win.exportLibrarySymbol(); });
+    symbolMenu->addAction("Delete Library Symbol", &win,
+                          [&win]() { win.deleteLibrarySymbol(); });
     auto *viewMenu = win.menuBar()->addMenu("View");
     viewMenu->addAction("Fit", &win, [&win]() { win.canvas->fit(); });
     viewMenu->addAction("Next Tab", QKeySequence("Ctrl+Tab"), &win, [&win]() {

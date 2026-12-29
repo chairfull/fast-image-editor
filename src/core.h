@@ -181,6 +181,30 @@ bool moveNode(Symbol &sym, const QString &id, const QString &parentGroupId, int 
 bool deleteNode(Symbol &sym, const QString &id);
 Node *duplicateNode(Symbol &sym, const QString &id); // sibling copy, nullptr if absent
 
+// symbols: creation / library ops (GUI op = CLI op)
+QString uniqueSymbolName(const Document &doc, const QString &base);
+QRectF nodeLocalBounds(Document &doc, const Node &node); // before node.transform()
+QRectF nodeParentBounds(Document &doc, const Node &node); // after node.transform()
+int symbolInstanceCount(const Document &doc, const QString &symbolId);
+Symbol *createSymbol(Document &doc, const QString &name, int w, int h);
+bool convertToSymbol(Document &doc, Symbol &parent, const QStringList &ids,
+                     const QString &name, QString *err, QString *symbolId = nullptr,
+                     QString *instanceId = nullptr);
+Symbol *duplicateSymbol(Document &doc, const QString &symbolId, const QString &name = {});
+bool renameSymbol(Document &doc, const QString &symbolId, const QString &name, QString *err);
+bool deleteSymbol(Document &doc, const QString &symbolId, bool deleteInstances,
+                  QString *err, int *instances = nullptr);
+bool placeInstance(Document &doc, Symbol &parent, const QString &symbolId, double x, double y,
+                   const QString &name, QString *err, QString *instanceId = nullptr);
+bool swapInstanceSymbol(Document &doc, Symbol &parent, const QString &nodeId,
+                        const QString &newSymbolId, QString *err);
+bool breakApartInstance(Document &doc, Symbol &parent, const QString &nodeId,
+                        QString *err, QString *groupId = nullptr);
+bool upsertVariantGroup(Symbol &sym, const VariantGroup &group, QString *err);
+bool upsertClip(Symbol &sym, const Clip &clip, QString *err);
+bool deleteMarker(Symbol &sym, const QString &nameOrId);
+bool stampPlace(Node &stamp, int cellX, int cellY, bool erase);
+
 // cycle check: may parentSymbol contain an instance/stamp of targetSymbol?
 bool canContain(const Document &doc, const QString &parentId, const QString &targetId, QString *cyclePath);
 bool validateDag(const Document &doc, QString *err);
