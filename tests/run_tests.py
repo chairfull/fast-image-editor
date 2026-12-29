@@ -952,4 +952,138 @@ check("palette+fill gradient export", man["palette"][1] == "#00ff00"
       and man["fills"][0]["fill2"] == "#0000ff")
 print(f"prim doc bytes: {prim_bytes}")
 
+# slice 8: camera projection quick options
+import math
+cdoc = f"{ROOT}/cam.ppaint"
+jrun("create", cdoc, "--size", "400x400")
+# unlit exact face colours: R red, L blue, top white, bottom black, front green, back grey
+jrun("add-primitive", cdoc, "--kind", "box", "--name", "cube",
+     "--prim-size", "2,2,2", "--w", "400", "--h", "400", "--x", "0", "--y", "0",
+     "--faces", "#ff0000,#0000ff,#ffffff,#000000,#00ff00,#808080",
+     "--ambient", "1", "--light-intensity", "0")
+def cam_export(name):
+    jrun("export", cdoc, f"{ROOT}/{name}.png")
+    return Image.open(f"{ROOT}/{name}.png").convert("RGBA")
+def color_pts(im, rgb):
+    return [(x, y) for y in range(im.height) for x in range(im.width)
+            if im.getpixel((x, y))[:3] == rgb and im.getpixel((x, y))[3] > 200]
+def bbox(pts):
+    xs = [p[0] for p in pts]; ys = [p[1] for p in pts]
+    return min(xs), min(ys), max(xs), max(ys)
+def centroid(pts):
+    return (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
+
+out = jrun("set-camera", cdoc, "--layer", "cube", "--projection", "isometric")
+check("iso preset", out["camera"]["projection"] == "ortho"
+      and out["camera"]["preset"] == "isometric"
+      and abs(out["camera"]["yaw"] + 45) < 0.01
+      and abs(out["camera"]["pitch"] - 35.264) < 0.01)
+im = cam_export("cam-iso")
+cents = {}
+for name, rgb in [("front", (0, 255, 0)), ("left", (0, 0, 255)), ("top", (255, 255, 255))]:
+    pts = color_pts(im, rgb)
+    check(f"iso {name} face visible", len(pts) > 5000)
+    cents[name] = centroid(pts)
+ctr = (sum(c[0] for c in cents.values()) / 3, sum(c[1] for c in cents.values()) / 3)
+vecs = {k: (c[0] - ctr[0], c[1] - ctr[1]) for k, c in cents.items()}
+lens = [math.hypot(*v) for v in vecs.values()]
+check("iso face centroids equidistant", max(lens) / min(lens) < 1.08)
+angs = sorted(math.degrees(math.atan2(v[1], v[0])) for v in vecs.values())
+gaps = [angs[1] - angs[0], angs[2] - angs[1], angs[0] + 360 - angs[2]]
+check("iso axes 120deg apart", all(abs(g - 120) < 4 for g in gaps))
+alpha_pts = [(x, y) for y in range(400) for x in range(400)
+             if im.getpixel((x, y))[3] > 200]
+x0, y0, x1, y1 = bbox(alpha_pts)
+check("iso silhouette hexagon ratio", abs((x1 - x0) / (y1 - y0) - 0.866) < 0.03)
+
+for preset, rgb in [("front", (0, 255, 0)), ("side", (255, 0, 0)),
+                    ("top", (255, 255, 255))]:
+    out = jrun("set-camera", cdoc, "--layer", "cube", "--projection", preset)
+    im = cam_export(f"cam-{preset}")
+    pts = color_pts(im, rgb)
+    others = sum(len(color_pts(im, c)) for c in
+                 [(255,0,0),(0,0,255),(255,255,255),(0,255,0),(128,128,128)]
+                 if c != rgb)
+    x0, y0, x1, y1 = bbox(pts)
+    check(f"{preset} single square face", len(pts) > 100000 and others < 50
+          and abs((x1 - x0) - (y1 - y0)) <= 2 and x1 - x0 > 360)
+
+for preset, ratio in [("cabinet", 1 + 0.5 * math.cos(math.radians(45))),
+                      ("cavalier", 1 + math.cos(math.radians(45)))]:
+    out = jrun("set-camera", cdoc, "--layer", "cube", "--projection", preset)
+    check(f"{preset} preset params", out["camera"]["preset"] == preset
+          and out["camera"]["projection"] == "oblique"
+          and abs(out["camera"]["oblique_scale"] - (0.5 if preset == "cabinet" else 1.0)) < 0.01)
+    im = cam_export(f"cam-{preset}")
+    fx0, fy0, fx1, fy1 = bbox(color_pts(im, (0, 255, 0)))  # front face true shape
+    alpha_pts = [(x, y) for y in range(400) for x in range(400)
+                 if im.getpixel((x, y))[3] > 200]
+    x0, y0, x1, y1 = bbox(alpha_pts)
+    check(f"{preset} front square + depth ratio",
+          abs((fx1 - fx0) - (fy1 - fy0)) <= 2
+          and abs((x1 - x0) / (fx1 - fx0) - ratio) < 0.03
+          and abs((y1 - y0) / (fy1 - fy0) - ratio) < 0.03)
+
+out = jrun("set-camera", cdoc, "--layer", "cube", "--projection", "military")
+im = cam_export("cam-military")
+check("military plan + height faces", out["camera"]["preset"] == "military"
+      and len(color_pts(im, (255, 255, 255))) > 20000
+      and len(color_pts(im, (0, 255, 0))) > 5000)
+for preset, yaw, pitch in [("dimetric", -30, 26.565), ("trimetric", -35, 25)]:
+    out = jrun("set-camera", cdoc, "--layer", "cube", "--projection", preset)
+    check(f"{preset} preset", out["camera"]["preset"] == preset
+          and abs(out["camera"]["yaw"] - yaw) < 0.01
+          and abs(out["camera"]["pitch"] - pitch) < 0.01)
+    im = cam_export(f"cam-{preset}")
+    check(f"{preset} renders 3 faces",
+          all(len(color_pts(im, c)) > 3000
+              for c in [(0,255,0),(0,0,255),(255,255,255)]))
+# ortho no taper vs perspective taper: back/top edge widths via silhouette rows
+jrun("set-camera", cdoc, "--layer", "cube", "--projection", "ortho",
+     "--yaw", "-35", "--pitch", "20")
+im_o = cam_export("cam-ortho")
+jrun("set-camera", cdoc, "--layer", "cube", "--projection", "perspective")
+im_p = cam_export("cam-persp")
+check("ortho vs perspective differ",
+      sum(1 for a, b in zip(im_o.getdata(), im_p.getdata()) if a != b) > 2000)
+out = jrun("set-camera", cdoc, "--layer", "cube", "--projection", "curvilinear",
+           "--curve", "0.8")
+im_c = cam_export("cam-curve")
+check("curvilinear remap differs, centre kept",
+      out["camera"]["preset"] == "curvilinear"
+      and sum(1 for a, b in zip(im_p.getdata(), im_c.getdata()) if a != b) > 500
+      and im_c.getpixel((200, 200)) == im_p.getpixel((200, 200)))
+# custom oblique: no preset name; preset round-trips through manifest
+out = jrun("set-camera", cdoc, "--layer", "cube", "--projection", "oblique",
+           "--yaw", "0", "--pitch", "0", "--oblique-angle", "30",
+           "--oblique-scale", "0.7")
+check("custom oblique no preset", "preset" not in out["camera"]
+      and abs(out["camera"]["oblique_angle"] - 30) < 0.01)
+jrun("set-camera", cdoc, "--layer", "cube", "--projection", "isometric")
+man = jrun("export-separate", cdoc, f"{ROOT}/camsep")
+cam = man["primitives"][0]["camera"]
+check("preset manifest round-trip", cam["preset"] == "isometric"
+      and cam["projection"] == "ortho" and abs(cam["pitch"] - 35.264) < 0.01)
+out = jrun("export-model-frames", cdoc, "--layer", "cube", "--frames", "8",
+           f"{ROOT}/iso-turn.png")
+check("iso turntable", out["camera"]["preset"] == "isometric"
+      and abs(out["frames"][1]["yaw"] - 0.0) < 0.01
+      and Image.open(f"{ROOT}/iso-turn.png").size == (400 * 8, 400))
+r = run("set-camera", cdoc, "--layer", "cube", "--projection", "bogus", expect=1)
+check("bad projection refused", "bad projection" in r.stderr)
+# flipped room under iso + cabinet: interior back visible, front culled
+jrun("set-primitive", cdoc, "--layer", "cube", "--prim-size", "6,3,5",
+     "--flipped", "--faces", "#ff0000,#0000ff,#ffffff,#000000,#00ff00,#808080")
+for preset in ["isometric", "cabinet"]:
+    jrun("set-camera", cdoc, "--layer", "cube", "--projection", preset)
+    im = cam_export(f"cam-room-{preset}")
+    check(f"flipped room {preset}",
+          len(color_pts(im, (128, 128, 128))) > 3000
+          and len(color_pts(im, (0, 255, 0))) < 50)
+# model node camera preset too
+out = jrun("set-camera", mdoc, "--layer", "house", "--projection", "cabinet")
+check("model cabinet preset", out["camera"]["preset"] == "cabinet")
+
+
+
 print(f"{PASS} PASS")

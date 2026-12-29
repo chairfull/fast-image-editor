@@ -67,6 +67,33 @@ static Node *nodeArg(Document &doc, const Args &a) {
     return findNode(*sym, name);
 }
 
+// camera opts shared by model/primitive/set-camera; preset first, then
+// explicit angles/params override (preset label becomes custom)
+static bool applyCameraArgs(Node *n, const Args &a, QString *err) {
+    if (a.has("projection") && !applyCameraPreset(*n, a.get("projection"), err))
+        return false;
+    if (a.has("yaw")) n->camYaw = a.get("yaw").toDouble();
+    if (a.has("pitch")) n->camPitch = a.get("pitch").toDouble();
+    if (a.has("distance")) n->camDist = a.get("distance").toDouble();
+    if (a.has("fov")) n->camFov = a.get("fov").toDouble();
+    if (a.has("oblique-angle")) n->obliqueAngle = a.get("oblique-angle").toDouble();
+    if (a.has("oblique-scale")) n->obliqueScale = a.get("oblique-scale").toDouble();
+    if (a.has("curve")) n->camCurve = a.get("curve").toDouble();
+    if (a.has("target")) {
+        auto parts = a.get("target").split(',');
+        if (parts.size() == 3) {
+            n->camTargetX = parts[0].toDouble();
+            n->camTargetY = parts[1].toDouble();
+            n->camTargetZ = parts[2].toDouble();
+        }
+    }
+    if (a.has("light-yaw")) n->lightYaw = a.get("light-yaw").toDouble();
+    if (a.has("light-pitch")) n->lightPitch = a.get("light-pitch").toDouble();
+    if (a.has("light-intensity")) n->lightIntensity = a.get("light-intensity").toDouble();
+    if (a.has("ambient")) n->ambient = a.get("ambient").toDouble();
+    return true;
+}
+
 static int benchEdit(const QString &path) {
     Document doc;
     if (!loadOrFail(path, doc)) return 1;
@@ -191,7 +218,7 @@ int main(int argc, char **argv) {
                            "stamp-place", "layers", "add-text", "set-text", "add-shape", "set-shape",
                            "set-perspective", "fonts", "import-svg", "export-svg",
                            "add-model", "set-model", "models", "export-model-frames",
-                           "add-primitive", "set-primitive", "add-fill", "set-fill",
+                           "add-primitive", "set-primitive", "add-fill", "set-fill", "set-camera",
                            "set-alpha", "paint-mask", "mask-op", "palette",
                            "help", "--help"};
     bool isCli = cliCmds.contains(cmd);
@@ -265,12 +292,15 @@ int main(int argc, char **argv) {
                " set-shape DOC --layer L [same opts]\n"
                " add-model DOC model.obj|model.gltf|model.glb [--name N --x --y --w --h --into SYM\n"
                "   --yaw --pitch --distance N(0=fit) --fov --target x,y,z --light-yaw --light-pitch\n"
-               "   --light-intensity --ambient] (referenced, never packed)\n"
+               "   --light-intensity --ambient --projection P] (referenced, never packed)\n"
+               " set-camera DOC --layer L --projection perspective|ortho|isometric|dimetric|\n"
+               "   trimetric|cabinet|cavalier|military|top|front|side|curvilinear|oblique\n"
+               "   [--yaw --pitch --fov --distance --oblique-angle --oblique-scale --curve]\n"
                " set-model DOC --layer L [same opts] | models DOC | inspect DOC --models\n"
                " export-model-frames DOC --layer L --frames N out.png (turntable strip + .json)\n"
                " add-primitive DOC --kind box|sphere|cylinder|cone [--prim-size W,H,D --color\n"
                "   --faces r,l,top,bottom,front,back --flipped --hide-front --edges --flat\n"
-               "   --segments --rings --x --y --w --h --yaw --pitch --fov --into SYM]\n"
+               "   --segments --rings --x --y --w --h --yaw --pitch --fov --projection P --into SYM]\n"
                " set-primitive DOC --layer L [same opts; --no-flipped --no-hide-front --no-edges]\n"
                " add-fill DOC --color #rrggbb [--fill2 #rrggbb --x --y --w --h --into SYM]\n"
                " set-fill DOC --layer L [same opts] (solid fill: manifest only, no tiles)\n"
@@ -965,23 +995,7 @@ int main(int argc, char **argv) {
         }
         if (a.has("w")) n->modelW = a.get("w").toDouble();
         if (a.has("h")) n->modelH = a.get("h").toDouble();
-        if (a.has("yaw")) n->camYaw = a.get("yaw").toDouble();
-        if (a.has("pitch")) n->camPitch = a.get("pitch").toDouble();
-        if (a.has("distance")) n->camDist = a.get("distance").toDouble();
-        if (a.has("fov")) n->camFov = a.get("fov").toDouble();
-        if (a.has("target")) {
-            auto parts = a.get("target").split(',');
-            if (parts.size() == 3) {
-                n->camTargetX = parts[0].toDouble();
-                n->camTargetY = parts[1].toDouble();
-                n->camTargetZ = parts[2].toDouble();
-            }
-        }
-        if (a.has("light-yaw")) n->lightYaw = a.get("light-yaw").toDouble();
-        if (a.has("light-pitch")) n->lightPitch = a.get("light-pitch").toDouble();
-        if (a.has("light-intensity"))
-            n->lightIntensity = a.get("light-intensity").toDouble();
-        if (a.has("ambient")) n->ambient = a.get("ambient").toDouble();
+        if (!applyCameraArgs(n, a, &err)) return fail(err);
         if (a.has("export")) n->exportMode = a.get("export");
         ModelInfo mi = modelInfo(doc, *n);
         QJsonObject out{{"layer", n->name}, {"type", "model"},
@@ -991,13 +1005,22 @@ int main(int argc, char **argv) {
                         {"bounds3d", QJsonObject{
                             {"min", QJsonArray{mi.boundsMin.x(), mi.boundsMin.y(), mi.boundsMin.z()}},
                             {"max", QJsonArray{mi.boundsMax.x(), mi.boundsMax.y(), mi.boundsMax.z()}}}},
-                        {"camera", QJsonObject{{"yaw", n->camYaw}, {"pitch", n->camPitch},
-                                               {"distance", n->camDist}, {"fov", n->camFov}}},
+                        {"camera", cameraJson(*n)},
                         {"unsupported", QJsonArray::fromStringList(mi.unsupported)}};
         if (cmd == "add-model") sym->nodes.append(fresh);
         if (!saveOrFail(doc, path)) return 1;
         out["file_bytes"] = QFileInfo(path).size();
         printJson(out);
+        return 0;
+    }
+    if (cmd == "set-camera") {
+        Node *n = nodeArg(doc, a);
+        if (!n || (n->type != "model" && n->type != "primitive"))
+            return fail("select a model or primitive layer");
+        if (!applyCameraArgs(n, a, &err)) return fail(err);
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"layer", n->name}, {"type", n->type},
+                   {"camera", cameraJson(*n)}});
         return 0;
     }
     if (cmd == "export-model-frames") {
@@ -1192,22 +1215,7 @@ int main(int argc, char **argv) {
         if (a.has("rings")) n->primRings = a.get("rings").toInt();
         if (a.has("w")) n->modelW = a.get("w").toDouble();
         if (a.has("h")) n->modelH = a.get("h").toDouble();
-        if (a.has("yaw")) n->camYaw = a.get("yaw").toDouble();
-        if (a.has("pitch")) n->camPitch = a.get("pitch").toDouble();
-        if (a.has("distance")) n->camDist = a.get("distance").toDouble();
-        if (a.has("fov")) n->camFov = a.get("fov").toDouble();
-        if (a.has("target")) {
-            auto parts = a.get("target").split(',');
-            if (parts.size() == 3) {
-                n->camTargetX = parts[0].toDouble();
-                n->camTargetY = parts[1].toDouble();
-                n->camTargetZ = parts[2].toDouble();
-            }
-        }
-        if (a.has("light-yaw")) n->lightYaw = a.get("light-yaw").toDouble();
-        if (a.has("light-pitch")) n->lightPitch = a.get("light-pitch").toDouble();
-        if (a.has("light-intensity")) n->lightIntensity = a.get("light-intensity").toDouble();
-        if (a.has("ambient")) n->ambient = a.get("ambient").toDouble();
+        if (!applyCameraArgs(n, a, &err)) return fail(err);
         if (a.has("export")) n->exportMode = a.get("export");
         QJsonObject out{{"layer", n->name}, {"type", "primitive"},
                         {"kind", n->primKind},
@@ -1218,10 +1226,7 @@ int main(int argc, char **argv) {
                         {"hide_front", n->primHideFront},
                         {"edges", n->primEdges}, {"smooth", n->primSmooth},
                         {"triangles", primitiveTriCount(*n)},
-                        {"camera", QJsonObject{{"yaw", n->camYaw},
-                                               {"pitch", n->camPitch},
-                                               {"distance", n->camDist},
-                                               {"fov", n->camFov}}}};
+                        {"camera", cameraJson(*n)}};
         if (cmd == "add-primitive") sym->nodes.append(fresh);
         if (!saveOrFail(doc, path)) return 1;
         out["file_bytes"] = QFileInfo(path).size();

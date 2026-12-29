@@ -629,7 +629,10 @@ QRectF modelLocalBounds(const Node &node) {
 }
 
 // cull: 0 double-sided (models, hide-front room), 1 inside faces only
-// (flipped room/dome), 2 outside faces only (solid primitive)
+// (flipped room/dome), 2 outside faces only (solid primitive).
+// Projection: perspective (divide), ortho (parallel), oblique (parallel +
+// depth-axis shear at obliqueAngle/obliqueScale), curvilinear (perspective
+// render + radial remap). Parallel depth = distance along forward axis.
 static QImage renderMeshImage(const Mesh &mesh, const Node &node, int w, int h,
                               int cull, bool drawEdges) {
     QVector3D center = (mesh.boundsMin + mesh.boundsMax) * 0.5f +
@@ -641,9 +644,11 @@ static QImage renderMeshImage(const Mesh &mesh, const Node &node, int w, int h,
     double fovH = 2 * std::atan(std::tan(fov / 2) * aspect);
     double fitDist = radius / std::sin(qMin(fov, fovH) / 2) * 1.02;
     double dist = node.camDist > 0 ? node.camDist : fitDist;
+    bool persp = node.camProjection != "ortho" && node.camProjection != "oblique";
+    bool oblique = node.camProjection == "oblique";
     QVector3D eyeDir = dirFromYawPitch(node.camYaw, node.camPitch);
     QVector3D eye = center + eyeDir * float(dist);
-    QVector3D forward = (center - eye).normalized();
+    QVector3D forward = -eyeDir;
     QVector3D up0 = std::abs(forward.y()) > 0.99f ? QVector3D(0, 0, -1)
                                                : QVector3D(0, 1, 0);
     QVector3D right = QVector3D::crossProduct(forward, up0).normalized();
@@ -651,19 +656,70 @@ static QImage renderMeshImage(const Mesh &mesh, const Node &node, int w, int h,
     QVector3D lightDir = dirFromYawPitch(node.lightYaw, node.lightPitch);
     double focal = (h / 2.0) / std::tan(fov / 2);
     double nearZ = qMax(1e-4, dist - radius * 1.5);
+    double oblA = node.obliqueAngle * M_PI / 180.0;
+    double oblX = node.obliqueScale * std::cos(oblA);
+    double oblY = node.obliqueScale * std::sin(oblA);
+
+    // camera-space coords per vertex: px/py pre-scale, d = depth away
+    struct CV { double px, py, d; };
+    auto camSpace = [&](const QVector3D &pos) {
+        QVector3D rel = pos - center;
+        double vx = QVector3D::dotProduct(rel, right);
+        double vy = QVector3D::dotProduct(rel, up);
+        double d = QVector3D::dotProduct(rel, forward);
+        if (oblique) { vx += d * oblX; vy += d * oblY; }
+        return CV{vx, vy, d};
+    };
+    // parallel fit: exact projected bounds (incl. oblique shear + edges)
+    double scale = focal / dist, offX = 0, offY = 0;
+    if (!persp && node.camDist <= 0) {
+        double mnx = 1e30, mxx = -1e30, mny = 1e30, mxy = -1e30;
+        auto eat = [&](const QVector3D &pos) {
+            CV c = camSpace(pos);
+            mnx = qMin(mnx, c.px); mxx = qMax(mxx, c.px);
+            mny = qMin(mny, c.py); mxy = qMax(mxy, c.py);
+        };
+        for (auto &v : mesh.tris) eat(v.pos);
+        for (auto &e : mesh.edges) { eat(e.first); eat(e.second); }
+        double rw = qMax(1e-6, mxx - mnx), rh = qMax(1e-6, mxy - mny);
+        scale = qMin(w * 0.96 / rw, h * 0.96 / rh);
+        offX = (mnx + mxx) / 2; offY = (mny + mxy) / 2;
+    }
+    auto project = [&](const QVector3D &pos, double &sx, double &sy,
+                       double &depth, double &invZ) {
+        CV c = camSpace(pos);
+        if (persp) {
+            double vz = dist + c.d;
+            if (vz <= nearZ * 0.05) return false;
+            sx = w / 2.0 + c.px * focal / vz;
+            sy = h / 2.0 - c.py * focal / vz;
+            depth = vz; invZ = 1.0 / vz;
+        } else {
+            sx = w / 2.0 + (c.px - offX) * scale;
+            sy = h / 2.0 - (c.py - offY) * scale;
+            depth = dist + c.d; invZ = 1.0; // affine interpolation
+        }
+        return true;
+    };
 
     QImage img(w, h, QImage::Format_RGBA8888);
     img.fill(Qt::transparent);
     QVector<float> depth(w * h, 1e30f);
 
-    struct SV { double x, y, invZ, u, v, r, g, b, a; };
+    struct SV { double x, y, invZ, dep, u, v, r, g, b, a; };
     for (int t = 0; t + 2 < mesh.tris.size(); t += 3) {
     if (cull != 0) {
         QVector3D nAvg = mesh.tris[t].normal + mesh.tris[t + 1].normal +
                          mesh.tris[t + 2].normal;
-        QVector3D centroid = (mesh.tris[t].pos + mesh.tris[t + 1].pos +
-                              mesh.tris[t + 2].pos) / 3.0f;
-        double facing = QVector3D::dotProduct(nAvg, eye - centroid);
+        // facing the viewer: perspective uses eye point, parallel the view dir
+        double facing;
+        if (persp) {
+            QVector3D centroid = (mesh.tris[t].pos + mesh.tris[t + 1].pos +
+                                  mesh.tris[t + 2].pos) / 3.0f;
+            facing = QVector3D::dotProduct(nAvg, eye - centroid);
+        } else {
+            facing = QVector3D::dotProduct(nAvg, eyeDir);
+        }
         if (cull == 1 && facing > 0) continue; // flipped: inside faces only
         if (cull == 2 && facing < 0) continue; // solid: outside faces only
     }
@@ -672,19 +728,14 @@ static QImage renderMeshImage(const Mesh &mesh, const Node &node, int w, int h,
     bool behind = false;
     for (int k = 0; k < 3; k++) {
         const MVert &v = mesh.tris[t + k];
-        QVector3D rel = v.pos - eye;
-        double vx = QVector3D::dotProduct(rel, right);
-        double vy = QVector3D::dotProduct(rel, up);
-        double vz = QVector3D::dotProduct(rel, forward);
-        if (vz <= nearZ * 0.05) { behind = true; break; }
+        if (!project(v.pos, sv[k].x, sv[k].y, sv[k].dep, sv[k].invZ)) {
+            behind = true; break;
+        }
         QVector3D n = v.normal;
-        if (QVector3D::dotProduct(n, eye - v.pos) < 0) n = -n; // double-sided
+        if (QVector3D::dotProduct(n, eyeDir) < 0) n = -n; // double-sided
         double diffuse = qMax(0.0f, QVector3D::dotProduct(n, lightDir));
         double shade = qBound(0.0, node.ambient + node.lightIntensity * diffuse,
                               1.5);
-        sv[k].x = w / 2.0 + vx * focal / vz;
-        sv[k].y = h / 2.0 - vy * focal / vz;
-        sv[k].invZ = 1.0 / vz;
         sv[k].u = v.u; sv[k].v = v.v;
         sv[k].r = qMin(1.0, v.r * shade);
         sv[k].g = qMin(1.0, v.g * shade);
@@ -715,9 +766,10 @@ static QImage renderMeshImage(const Mesh &mesh, const Node &node, int w, int h,
             double w2 = 1 - w0 - w1;
             if (w0 < 0 || w1 < 0 || w2 < 0) continue;
             double invZ = w0 * sv[0].invZ + w1 * sv[1].invZ + w2 * sv[2].invZ;
-            float z = float(1.0 / invZ);
+            double z = persp ? 1.0 / invZ
+                             : w0 * sv[0].dep + w1 * sv[1].dep + w2 * sv[2].dep;
             int di = y * w + x;
-            if (z >= depth[di]) continue;
+            if (float(z) >= depth[di]) continue;
             auto interp = [&](double SV::*f) {
                 return (w0 * sv[0].*f * sv[0].invZ +
                         w1 * sv[1].*f * sv[1].invZ +
@@ -735,7 +787,7 @@ static QImage renderMeshImage(const Mesh &mesh, const Node &node, int w, int h,
                 b *= tp[2] / 255.0; a *= tp[3] / 255.0;
             }
             if (a <= 0.004) continue;
-            if (a > 0.98) depth[di] = z;
+            if (a > 0.98) depth[di] = float(z);
             uchar *dst = line + x * 4;
             double da = dst[3] / 255.0;
             double outA = a + da * (1 - a);
@@ -752,19 +804,37 @@ static QImage renderMeshImage(const Mesh &mesh, const Node &node, int w, int h,
         QPainter p(&img);
         p.setRenderHint(QPainter::Antialiasing);
         p.setPen(QPen(QColor(20, 20, 20, 210), qMax(1.0, w / 420.0)));
-        auto project = [&](const QVector3D &pos, QPointF &out) {
-            QVector3D rel = pos - eye;
-            double vz = QVector3D::dotProduct(rel, forward);
-            if (vz <= nearZ * 0.05) return false;
-            out = {w / 2.0 + QVector3D::dotProduct(rel, right) * focal / vz,
-                   h / 2.0 - QVector3D::dotProduct(rel, up) * focal / vz};
-            return true;
-        };
         for (auto &e : mesh.edges) {
-            QPointF a, b;
-            if (project(e.first, a) && project(e.second, b)) p.drawLine(a, b);
+            double ax, ay, bx, by, dep, inv;
+            if (project(e.first, ax, ay, dep, inv) &&
+                project(e.second, bx, by, dep, inv))
+                p.drawLine(QPointF(ax, ay), QPointF(bx, by));
         }
         p.end();
+    }
+    if (node.camProjection == "curvilinear") {
+        // radial remap of the perspective render (labelled approximation:
+        // straight lines bow, centre unchanged, corners pulled in)
+        double k = qBound(0.0, node.camCurve, 1.0) * 1.2; // theta max scale
+        QImage out(w, h, QImage::Format_RGBA8888);
+        out.fill(Qt::transparent);
+        double cx = w / 2.0, cy = h / 2.0;
+        double rmax = std::sqrt(cx * cx + cy * cy);
+        for (int y = 0; y < h; y++) {
+            uchar *line = out.scanLine(y);
+            for (int x = 0; x < w; x++) {
+                double dx = x + 0.5 - cx, dy = y + 0.5 - cy;
+                double rn = std::sqrt(dx * dx + dy * dy) / rmax;
+                double rs = k < 1e-6 ? rn
+                                     : std::sin(rn * k) / std::sin(k);
+                double f = rn < 1e-9 ? 1.0 : rs / rn;
+                int sx = int(std::floor(cx + dx * f));
+                int sy = int(std::floor(cy + dy * f));
+                if (sx < 0 || sy < 0 || sx >= w || sy >= h) continue;
+                memcpy(line + x * 4, img.constScanLine(sy) + sx * 4, 4);
+            }
+        }
+        return out;
     }
     return img;
 }
@@ -788,8 +858,12 @@ QImage renderModelImage(Document &doc, const Node &node, double scale,
                       .arg(node.camTargetZ, 0, 'f', 3)
                       .arg(node.lightYaw, 0, 'f', 1).arg(node.lightPitch, 0, 'f', 1)
                       .arg(w).arg(h) +
-                  QString("|%1|%2").arg(node.lightIntensity, 0, 'f', 3)
-                                   .arg(node.ambient, 0, 'f', 3);
+                  QString("|%1|%2|%3|%4|%5|%6").arg(node.lightIntensity, 0, 'f', 3)
+                                   .arg(node.ambient, 0, 'f', 3)
+                                   .arg(node.camProjection)
+                                   .arg(node.obliqueAngle, 0, 'f', 2)
+                                   .arg(node.obliqueScale, 0, 'f', 3)
+                                   .arg(node.camCurve, 0, 'f', 3);
     auto cached = doc.modelRenderCache.find(key);
     if (cached != doc.modelRenderCache.end()) return cached.value();
 
@@ -951,9 +1025,11 @@ QImage renderPrimitiveImage(Document &doc, const Node &node, double scale,
                       .arg(node.camDist, 0, 'f', 4).arg(node.camFov, 0, 'f', 2)
                       .arg(node.lightYaw, 0, 'f', 1).arg(node.lightPitch, 0, 'f', 1)
                       .arg(w).arg(h) +
-                  QString("|%1|%2|%3|%4|%5")
+                  QString("|%1|%2|%3|%4|%5|%6|%7|%8|%9")
                       .arg(node.lightIntensity, 0, 'f', 3).arg(node.ambient, 0, 'f', 3)
-                      .arg(node.camTargetX).arg(node.camTargetY).arg(node.camTargetZ);
+                      .arg(node.camTargetX).arg(node.camTargetY).arg(node.camTargetZ)
+                      .arg(node.camProjection).arg(node.obliqueAngle, 0, 'f', 2)
+                      .arg(node.obliqueScale, 0, 'f', 3).arg(node.camCurve, 0, 'f', 3);
     auto cached = doc.modelRenderCache.find(key);
     if (cached != doc.modelRenderCache.end()) return cached.value();
     Mesh mesh = buildPrimitiveMesh(node);
@@ -1002,10 +1078,7 @@ bool exportModelFrames(Document &doc, const Node &node, int frames,
         {"name", node.name},
         {"model", QJsonObject{{"path", node.modelPath}, {"hash", node.modelHash},
                               {"status", info.status}, {"format", info.format}}},
-        {"camera", QJsonObject{{"yaw", node.camYaw}, {"pitch", node.camPitch},
-                               {"distance", node.camDist}, {"fov", node.camFov},
-                               {"target", QJsonArray{node.camTargetX, node.camTargetY,
-                                                     node.camTargetZ}}}},
+        {"camera", cameraJson(node)},
         {"light", QJsonObject{{"yaw", node.lightYaw}, {"pitch", node.lightPitch},
                               {"intensity", node.lightIntensity},
                               {"ambient", node.ambient}}},

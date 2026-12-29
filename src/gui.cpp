@@ -1250,6 +1250,7 @@ protected:
             win->wsChanged();
             win->refreshAll();
         }
+        if (orbiting) win->refreshNodeProps(); // preset label refresh
         dragging = panning = painting = orbiting = false;
         markerDragging = stampPainting = false;
         dragMarkerIndex = -1;
@@ -1571,6 +1572,20 @@ void MainWin::keyPressEvent(QKeyEvent *e) {
     case Qt::Key_R: setTool(TRect); break;
     case Qt::Key_O: setTool(TEllipse); break;
     case Qt::Key_P: setTool(TPoly); break;
+    case Qt::Key_1: case Qt::Key_3: case Qt::Key_7: case Qt::Key_0: {
+        // Blender-numpad-ish views on selected model/primitive
+        Node *n = selectedNode();
+        if (n && (n->type == "model" || n->type == "primitive")) {
+            snapshot();
+            n = selectedNode();
+            applyCameraPreset(*n, e->key() == Qt::Key_1 ? "front"
+                                  : e->key() == Qt::Key_3 ? "side"
+                                  : e->key() == Qt::Key_7 ? "top"
+                                                          : "isometric");
+            touch(); refreshAll();
+        }
+        break;
+    }
     case Qt::Key_Return:
     case Qt::Key_Enter:
         if (tool == TPoly) canvas->finishPoly();
@@ -2114,6 +2129,91 @@ void MainWin::refreshNodeProps() {
         });
         return b;
     };
+    // camera quick options, shared by model + primitive
+    auto cameraProps = [&](Node *cur) {
+        auto *row = new QHBoxLayout();
+        row->addWidget(new QLabel("Proj", nodeBox));
+        auto *combo = new QComboBox(nodeBox);
+        combo->addItems({"Custom", "Perspective", "Ortho", "Isometric",
+                         "Dimetric", "Trimetric", "Cabinet", "Cavalier",
+                         "Military", "Top", "Front", "Side", "Curvilinear"});
+        QString preset = cameraPresetName(*cur);
+        combo->setCurrentText(preset.isEmpty()
+                                  ? "Custom"
+                                  : preset[0].toUpper() + preset.mid(1));
+        combo->setToolTip("Camera projection preset (keys 1/3/7/0: front/side/top/iso)");
+        connect(combo, &QComboBox::currentTextChanged, this,
+                [this, node](const QString &t) {
+                    if (t == "Custom") return;
+                    Node *nd = node();
+                    if (!nd) return;
+                    snapshot(); nd = node();
+                    applyCameraPreset(*nd, t.toLower());
+                    touch(); refreshAll();
+                });
+        row->addWidget(combo, 1);
+        nodeLayout->addLayout(row);
+        auto spinRow = [&](const QString &label, double val, int lo, int hi,
+                           const QString &tip,
+                           std::function<void(Node *, double)> apply) {
+            auto *r = new QHBoxLayout();
+            r->addWidget(new QLabel(label, nodeBox));
+            auto *spin = new QSpinBox(nodeBox);
+            spin->setRange(lo, hi); spin->setValue(int(std::round(val)));
+            spin->setToolTip(tip); spin->setKeyboardTracking(false);
+            connect(spin, &QSpinBox::valueChanged, this,
+                    [this, node, apply](int v) {
+                        Node *nd = node();
+                        if (!nd) return;
+                        snapshot(); nd = node(); apply(nd, v);
+                        touch(); canvas->refreshItems(); refreshNodeProps();
+                    });
+            r->addWidget(spin, 1);
+            nodeLayout->addLayout(r);
+        };
+        auto dSpinRow = [&](const QString &label, double val, double lo,
+                            double hi, double step, const QString &tip,
+                            std::function<void(Node *, double)> apply) {
+            auto *r = new QHBoxLayout();
+            r->addWidget(new QLabel(label, nodeBox));
+            auto *spin = new QDoubleSpinBox(nodeBox);
+            spin->setRange(lo, hi); spin->setSingleStep(step);
+            spin->setDecimals(2); spin->setValue(val);
+            spin->setToolTip(tip); spin->setKeyboardTracking(false);
+            connect(spin, &QDoubleSpinBox::valueChanged, this,
+                    [this, node, apply](double v) {
+                        Node *nd = node();
+                        if (!nd) return;
+                        snapshot(); nd = node(); apply(nd, v);
+                        touch(); canvas->refreshItems(); refreshNodeProps();
+                    });
+            r->addWidget(spin, 1);
+            nodeLayout->addLayout(r);
+        };
+        spinRow("Yaw", cur->camYaw, -360, 360,
+                "Camera yaw (Ctrl+drag canvas to orbit)",
+                [](Node *nd, double v) { nd->camYaw = v; });
+        spinRow("Pitch", cur->camPitch, -90, 90, "Camera pitch",
+                [](Node *nd, double v) { nd->camPitch = v; });
+        if (cur->camProjection == "perspective" ||
+            cur->camProjection == "curvilinear")
+            spinRow("FOV", cur->camFov, 5, 120, "Camera field of view",
+                    [](Node *nd, double v) { nd->camFov = v; });
+        if (cur->camProjection == "oblique") {
+            dSpinRow("Obl angle", cur->obliqueAngle, -180, 180, 5,
+                     "Oblique depth-axis angle (deg)",
+                     [](Node *nd, double v) { nd->obliqueAngle = v; });
+            dSpinRow("Obl scale", cur->obliqueScale, 0, 2, 0.05,
+                     "Oblique depth foreshortening (cabinet 0.5, cavalier 1)",
+                     [](Node *nd, double v) { nd->obliqueScale = v; });
+        }
+        if (cur->camProjection == "curvilinear")
+            dSpinRow("Curve", cur->camCurve, 0, 1, 0.05,
+                     "Curvilinear strength (radial remap)",
+                     [](Node *nd, double v) { nd->camCurve = v; });
+        spinRow("Light", cur->lightYaw, -360, 360, "Light yaw",
+                [](Node *nd, double v) { nd->lightYaw = v; });
+    };
     if (n->type == "text") {
         auto *edit = new QLineEdit(n->text, nodeBox);
         edit->setToolTip("Text (double-click canvas for multiline)");
@@ -2303,37 +2403,7 @@ void MainWin::refreshNodeProps() {
         if (mi.missing || mi.hashMismatch)
             status->setStyleSheet("color:#e8a33d");
         nodeLayout->addWidget(status);
-        auto spinRow = [&](const QString &label, double val, int lo, int hi,
-                           const QString &tip,
-                           std::function<void(Node *, double)> apply) {
-            auto *row = new QHBoxLayout();
-            row->addWidget(new QLabel(label, nodeBox));
-            auto *spin = new QSpinBox(nodeBox);
-            spin->setRange(lo, hi);
-            spin->setValue(int(val));
-            spin->setToolTip(tip);
-            spin->setKeyboardTracking(false);
-            connect(spin, &QSpinBox::valueChanged, this,
-                    [this, node, apply](int v) {
-                        Node *nd = node();
-                        if (!nd) return;
-                        snapshot();
-                        nd = node();
-                        apply(nd, v);
-                        touch();
-                        canvas->refreshItems();
-                    });
-            row->addWidget(spin, 1);
-            nodeLayout->addLayout(row);
-        };
-        spinRow("Yaw", n->camYaw, -360, 360, "Camera yaw (Ctrl+drag canvas to orbit)",
-                [](Node *nd, double v) { nd->camYaw = v; });
-        spinRow("Pitch", n->camPitch, -89, 89, "Camera pitch",
-                [](Node *nd, double v) { nd->camPitch = v; });
-        spinRow("FOV", n->camFov, 5, 120, "Camera field of view",
-                [](Node *nd, double v) { nd->camFov = v; });
-        spinRow("Light", n->lightYaw, -360, 360, "Light yaw",
-                [](Node *nd, double v) { nd->lightYaw = v; });
+        cameraProps(n);
         auto *btnRow = new QHBoxLayout();
         auto *relinkBtn = new QPushButton("Relink…", nodeBox);
         relinkBtn->setToolTip("Reference a model file by path; never packed");
@@ -2484,32 +2554,7 @@ void MainWin::refreshNodeProps() {
                                       [](Node *nd, int v) { nd->primRings = v; }));
             nodeLayout->addLayout(segRow);
         }
-        auto spinRow = [&](const QString &label, double val, int lo, int hi,
-                           const QString &tip,
-                           std::function<void(Node *, double)> apply) {
-            auto *r = new QHBoxLayout();
-            r->addWidget(new QLabel(label, nodeBox));
-            auto *spin = new QSpinBox(nodeBox);
-            spin->setRange(lo, hi); spin->setValue(int(val));
-            spin->setToolTip(tip); spin->setKeyboardTracking(false);
-            connect(spin, &QSpinBox::valueChanged, this,
-                    [this, node, apply](int v) {
-                        Node *nd = node();
-                        if (!nd) return;
-                        snapshot(); nd = node(); apply(nd, v);
-                        touch(); canvas->refreshItems();
-                    });
-            r->addWidget(spin, 1);
-            nodeLayout->addLayout(r);
-        };
-        spinRow("Yaw", n->camYaw, -360, 360, "Camera yaw (Ctrl+drag canvas to orbit)",
-                [](Node *nd, double v) { nd->camYaw = v; });
-        spinRow("Pitch", n->camPitch, -89, 89, "Camera pitch",
-                [](Node *nd, double v) { nd->camPitch = v; });
-        spinRow("FOV", n->camFov, 5, 120, "Camera field of view",
-                [](Node *nd, double v) { nd->camFov = v; });
-        spinRow("Light", n->lightYaw, -360, 360, "Light yaw",
-                [](Node *nd, double v) { nd->lightYaw = v; });
+        cameraProps(n);
     }
     if (n->type == "fill") {
         auto *row = new QHBoxLayout();

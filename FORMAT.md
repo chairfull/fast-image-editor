@@ -120,7 +120,12 @@ insert and load, cycle path reported. Render depth cap 16.
   absent from flattened pixels.
 - Model node: `model{path,hash}` (relative to doc when possible; the file
   is **never packed**), `size[w,h]`, `camera{yaw,pitch,distance(0=fit),
-  fov,target[3]}`, `light{yaw,pitch,intensity,ambient}`. Static
+  fov,projection(perspective|ortho|oblique|curvilinear),preset?,
+  oblique_angle/oblique_scale?,curve?,target[3]}`,
+  `light{yaw,pitch,intensity,ambient}`. Presets: isometric ortho
+  yaw-45/pitch35.264, dimetric -30/26.565, trimetric -35/25, cabinet
+  oblique front 45°/0.5, cavalier 45°/1, military oblique plan -135°/1,
+  top/front/side ortho; curvilinear = perspective + radial remap. Static
   glTF/GLB/OBJ (+MTL, base-colour texture referenced beside the model).
   Manifest top-level `models[]` is pollable (`models`, `inspect --models`
   add status ok/missing/hash-mismatch/error, triangles, bounds3d,

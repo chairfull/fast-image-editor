@@ -130,6 +130,9 @@ struct Node {
     double modelW = 320, modelH = 240;
     double camYaw = -35, camPitch = 20, camDist = 0; // dist 0 = fit
     double camFov = 40, camTargetX = 0, camTargetY = 0, camTargetZ = 0;
+    QString camProjection = "perspective"; // perspective|ortho|oblique|curvilinear
+    double obliqueAngle = 45, obliqueScale = 0.5; // depth-axis angle deg / foreshorten
+    double camCurve = 0.5; // curvilinear strength 0..1 (radial remap)
     double lightYaw = -40, lightPitch = 50, lightIntensity = 1.0, ambient = 0.35;
     // primitive (parametric generated mesh, manifest only; camera/light/size
     // share the model fields above)
@@ -370,6 +373,12 @@ QRectF primitiveLocalBounds(const Node &node);
 QImage renderPrimitiveImage(Document &doc, const Node &node, double scale,
                             QPointF *offsetOut = nullptr);
 int primitiveTriCount(const Node &node);
+// camera projection quick options (model + primitive share the camera)
+QStringList cameraPresets(); // perspective ortho isometric dimetric trimetric
+                             // cabinet cavalier military top front side curvilinear
+bool applyCameraPreset(Node &node, const QString &preset, QString *err = nullptr);
+QString cameraPresetName(const Node &node); // exact preset or "" (custom)
+QJsonObject cameraJson(const Node &node);
 Node makeFillNode(const QString &color, double w, double h, const QString &name = {});
 QRectF fillLocalBounds(const Node &node);
 QImage renderFillImage(const Node &node, double scale, QPointF *offsetOut = nullptr);

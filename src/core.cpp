@@ -475,6 +475,96 @@ static QMap<QString, QString> tilesFromJson(const QJsonObject &o) {
     for (auto it = o.begin(); it != o.end(); ++it) m[it.key()] = it.value().toString();
     return m;
 }
+// ---- camera projection quick options ----
+// Exact presets (yaw/pitch deg, eye direction; front face is +Z):
+//  perspective  projection only, angles kept      ortho  projection only
+//  isometric    ortho yaw -45 pitch 35.264 (=atan(1/sqrt2), axes equal, 120 deg)
+//  dimetric     ortho yaw -30 pitch 26.565 (=atan(0.5); X/Y axes equal length)
+//  trimetric    ortho yaw -35 pitch 25 (all three axes differ)
+//  cabinet      oblique front (yaw/pitch 0), depth 45 deg, scale 0.5
+//  cavalier     oblique front, depth 45 deg, scale 1.0
+//  military     oblique plan (yaw 0 pitch 90), height axis -135 deg, scale 1.0
+//  top/plan     ortho yaw 0 pitch 90   front ortho 0/0   side ortho yaw 90/0
+//  curvilinear  perspective + radial remap, curve strength kept
+QStringList cameraPresets() {
+    return {"perspective", "ortho", "isometric", "dimetric", "trimetric",
+            "cabinet", "cavalier", "military", "top", "front", "side",
+            "curvilinear"};
+}
+bool applyCameraPreset(Node &n, const QString &presetIn, QString *err) {
+    QString p = presetIn.toLower();
+    if (p == "plan") p = "top";
+    if (p == "orthographic" || p == "parallel") p = "ortho";
+    if (p == "fisheye") p = "curvilinear";
+    if (p == "perspective") { n.camProjection = "perspective"; return true; }
+    if (p == "ortho") { n.camProjection = "ortho"; return true; }
+    if (p == "oblique") { n.camProjection = "oblique"; return true; }
+    if (p == "curvilinear") { n.camProjection = "curvilinear"; return true; }
+    if (p == "isometric") {
+        n.camProjection = "ortho"; n.camYaw = -45; n.camPitch = 35.26438968;
+    } else if (p == "dimetric") {
+        n.camProjection = "ortho"; n.camYaw = -30; n.camPitch = 26.56505118;
+    } else if (p == "trimetric") {
+        n.camProjection = "ortho"; n.camYaw = -35; n.camPitch = 25;
+    } else if (p == "cabinet") {
+        n.camProjection = "oblique"; n.camYaw = 0; n.camPitch = 0;
+        n.obliqueAngle = 45; n.obliqueScale = 0.5;
+    } else if (p == "cavalier") {
+        n.camProjection = "oblique"; n.camYaw = 0; n.camPitch = 0;
+        n.obliqueAngle = 45; n.obliqueScale = 1.0;
+    } else if (p == "military") {
+        n.camProjection = "oblique"; n.camYaw = 0; n.camPitch = 90;
+        n.obliqueAngle = -135; n.obliqueScale = 1.0;
+    } else if (p == "top") {
+        n.camProjection = "ortho"; n.camYaw = 0; n.camPitch = 90;
+    } else if (p == "front") {
+        n.camProjection = "ortho"; n.camYaw = 0; n.camPitch = 0;
+    } else if (p == "side") {
+        n.camProjection = "ortho"; n.camYaw = 90; n.camPitch = 0;
+    } else {
+        if (err) *err = "bad projection " + presetIn + " (" +
+                        cameraPresets().join("|") + "|oblique)";
+        return false;
+    }
+    return true;
+}
+QString cameraPresetName(const Node &n) {
+    auto near = [](double a, double b) { return std::abs(a - b) < 0.01; };
+    if (n.camProjection == "ortho") {
+        if (near(n.camYaw, -45) && near(n.camPitch, 35.26438968)) return "isometric";
+        if (near(n.camYaw, -30) && near(n.camPitch, 26.56505118)) return "dimetric";
+        if (near(n.camYaw, -35) && near(n.camPitch, 25)) return "trimetric";
+        if (near(n.camYaw, 0) && near(n.camPitch, 90)) return "top";
+        if (near(n.camYaw, 0) && near(n.camPitch, 0)) return "front";
+        if (near(n.camYaw, 90) && near(n.camPitch, 0)) return "side";
+        return "ortho";
+    }
+    if (n.camProjection == "oblique") {
+        if (near(n.camYaw, 0) && near(n.camPitch, 0) &&
+            near(n.obliqueAngle, 45) && near(n.obliqueScale, 0.5)) return "cabinet";
+        if (near(n.camYaw, 0) && near(n.camPitch, 0) &&
+            near(n.obliqueAngle, 45) && near(n.obliqueScale, 1.0)) return "cavalier";
+        if (near(n.camYaw, 0) && near(n.camPitch, 90) &&
+            near(n.obliqueAngle, -135) && near(n.obliqueScale, 1.0)) return "military";
+        return "";
+    }
+    if (n.camProjection == "curvilinear") return "curvilinear";
+    return "perspective";
+}
+QJsonObject cameraJson(const Node &n) {
+    QJsonObject o{{"yaw", n.camYaw}, {"pitch", n.camPitch},
+                  {"distance", n.camDist}, {"fov", n.camFov},
+                  {"projection", n.camProjection},
+                  {"target", QJsonArray{n.camTargetX, n.camTargetY, n.camTargetZ}}};
+    if (n.camProjection == "oblique") {
+        o["oblique_angle"] = n.obliqueAngle;
+        o["oblique_scale"] = n.obliqueScale;
+    }
+    if (n.camProjection == "curvilinear") o["curve"] = n.camCurve;
+    QString preset = cameraPresetName(n);
+    if (!preset.isEmpty()) o["preset"] = preset;
+    return o;
+}
 QJsonObject Node::toJson() const {
     QJsonObject o{{"id", id}, {"name", name}, {"type", type}, {"visible", visible},
                   {"opacity", opacity}, {"blend", blend}, {"export", exportMode},
@@ -553,9 +643,7 @@ QJsonObject Node::toJson() const {
     } else if (type == "model") {
         o["model"] = QJsonObject{{"path", modelPath}, {"hash", modelHash}};
         o["size"] = QJsonArray{modelW, modelH};
-        o["camera"] = QJsonObject{{"yaw", camYaw}, {"pitch", camPitch},
-                                  {"distance", camDist}, {"fov", camFov},
-                                  {"target", QJsonArray{camTargetX, camTargetY, camTargetZ}}};
+        o["camera"] = cameraJson(*this);
         o["light"] = QJsonObject{{"yaw", lightYaw}, {"pitch", lightPitch},
                                  {"intensity", lightIntensity}, {"ambient", ambient}};
     } else if (type == "primitive") {
@@ -570,9 +658,7 @@ QJsonObject Node::toJson() const {
         if (!primSmooth) o["smooth"] = false;
         o["segments"] = primSegments; o["rings"] = primRings;
         o["size"] = QJsonArray{modelW, modelH};
-        o["camera"] = QJsonObject{{"yaw", camYaw}, {"pitch", camPitch},
-                                  {"distance", camDist}, {"fov", camFov},
-                                  {"target", QJsonArray{camTargetX, camTargetY, camTargetZ}}};
+        o["camera"] = cameraJson(*this);
         o["light"] = QJsonObject{{"yaw", lightYaw}, {"pitch", lightPitch},
                                  {"intensity", lightIntensity}, {"ambient", ambient}};
     } else if (type == "fill") {
@@ -700,6 +786,13 @@ Node Node::fromJson(const QJsonObject &o) {
             QJsonObject cam = o["camera"].toObject();
             n.camYaw = cam["yaw"].toDouble(-35); n.camPitch = cam["pitch"].toDouble(20);
             n.camDist = cam["distance"].toDouble(0); n.camFov = cam["fov"].toDouble(40);
+            n.camProjection = cam["projection"].toString("perspective");
+            if (!QStringList{"perspective", "ortho", "oblique", "curvilinear"}
+                     .contains(n.camProjection))
+                n.camProjection = "perspective";
+            n.obliqueAngle = cam["oblique_angle"].toDouble(45);
+            n.obliqueScale = cam["oblique_scale"].toDouble(0.5);
+            n.camCurve = cam["curve"].toDouble(0.5);
             QJsonArray tg = cam["target"].toArray();
             if (tg.size() == 3) { n.camTargetX = tg[0].toDouble(); n.camTargetY = tg[1].toDouble(); n.camTargetZ = tg[2].toDouble(); }
             QJsonObject li = o["light"].toObject();
@@ -4729,13 +4822,7 @@ QJsonObject exportDataJson(Document &doc, bool outlineText) {
                                           {"format", mi.format},
                                           {"missing", mi.missing},
                                           {"hash_mismatch", mi.hashMismatch}}},
-                    {"camera", QJsonObject{{"yaw", node.camYaw},
-                                           {"pitch", node.camPitch},
-                                           {"distance", node.camDist},
-                                           {"fov", node.camFov},
-                                           {"target", QJsonArray{node.camTargetX,
-                                                                 node.camTargetY,
-                                                                 node.camTargetZ}}}},
+                    {"camera", cameraJson(node)},
                     {"light", QJsonObject{{"yaw", node.lightYaw},
                                           {"pitch", node.lightPitch},
                                           {"intensity", node.lightIntensity},
@@ -4771,13 +4858,7 @@ QJsonObject exportDataJson(Document &doc, bool outlineText) {
                     {"hide_front", node.primHideFront},
                     {"edges", node.primEdges}, {"smooth", node.primSmooth},
                     {"segments", node.primSegments}, {"rings", node.primRings},
-                    {"camera", QJsonObject{{"yaw", node.camYaw},
-                                           {"pitch", node.camPitch},
-                                           {"distance", node.camDist},
-                                           {"fov", node.camFov},
-                                           {"target", QJsonArray{node.camTargetX,
-                                                                 node.camTargetY,
-                                                                 node.camTargetZ}}}},
+                    {"camera", cameraJson(node)},
                     {"light", QJsonObject{{"yaw", node.lightYaw},
                                           {"pitch", node.lightPitch},
                                           {"intensity", node.lightIntensity},

@@ -31,7 +31,10 @@ Fast image editor for games. Kit-bashing first, agents first.
   (basic shapes/text, skipped elements/line-styles reported).
 - 3D model nodes (spike): glTF/GLB/OBJ referenced by path+hash, never
   packed; static meshes, vertex colours, base-colour texture, one light.
-  Ctrl+drag orbits; yaw/pitch/FOV/light in props; missing = magenta
+  Ctrl+drag orbits; Proj preset + yaw/pitch/FOV/light in props
+  (perspective/ortho/isometric/dimetric/trimetric/cabinet/cavalier/
+  military/top/front/side/curvilinear; keys 1/3/7/0 = front/side/top/iso;
+  CLI `set-camera --projection …`); missing = magenta
   placeholder + relink. `models` / `inspect --models` polls status/tris/
   bounds; `export-model-frames` writes a turntable strip + manifest.
   Skinning/animation/morphs/extensions reported, static pose rendered.
