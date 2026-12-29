@@ -68,8 +68,10 @@ struct Island {
     static Island fromJson(const QJsonObject &o);
 };
 struct Node {
-    QString id, name, type = "raster"; // raster|group|instance|stamp|marker|text|shape|model
+    QString id, name, type = "raster"; // raster|group|instance|stamp|marker|text|shape|model|primitive|fill
     bool visible = true;
+    bool inheritAlpha = false; // Krita clipping: clipped to alpha below in same group/symbol
+    bool alphaLock = false; // preserve transparency while painting
     double opacity = 1.0;
     QString blend = "normal";
     QString exportMode = "inherit"; // inherit|separate|flatten|omit|data
@@ -129,6 +131,19 @@ struct Node {
     double camYaw = -35, camPitch = 20, camDist = 0; // dist 0 = fit
     double camFov = 40, camTargetX = 0, camTargetY = 0, camTargetZ = 0;
     double lightYaw = -40, lightPitch = 50, lightIntensity = 1.0, ambient = 0.35;
+    // primitive (parametric generated mesh, manifest only; camera/light/size
+    // share the model fields above)
+    QString primKind = "box"; // box|sphere|cylinder|cone
+    double primW = 2, primH = 2, primD = 2; // box W/H/D; sphere/cyl/cone: W=diameter, H=height
+    QString primColor = "#b8b0a4";
+    QStringList faceColors; // box: right,left,top,bottom,front,back (empty = primColor)
+    bool primFlipped = false; // render inside faces (room interior / dome)
+    bool primHideFront = false; // box: skip +Z face (dollhouse room view)
+    bool primEdges = false; // edge overlay lines
+    bool primSmooth = true; // sphere/cylinder/cone smooth shading
+    int primSegments = 32, primRings = 16;
+    // solid fill (one colour, manifest only; bounds in shapeW/shapeH,
+    // colour in fill, optional 2-stop gradient fill->fill2)
     // perspective quad (no scene camera): corners in node-local coords,
     // authoritative; tilt params regenerate them from local bounds.
     bool hasPersp = false;
@@ -182,6 +197,7 @@ struct Document {
     BlobStore blobs;
     QHash<QString, QImage> sourceCache; // decoded source images by blob/path key
     QHash<QString, QImage> modelRenderCache; // (hash,camera,light,size) -> render
+    QStringList palette; // doc palette (empty = palette lives in QSettings only)
     QString sourceDefault = "embed"; // embed|linked (import default)
     QString storageDefault = "lossless"; // lossless|photo95|photo90
     QString filePath;
@@ -270,7 +286,11 @@ struct DrawItem {
     double opacity = 1.0;
     QString name;
     bool dataOnly = false; // semantic area: GUI overlay, skipped in flatten/export
+    QImage clip; // inherit-alpha: alpha of everything below in same group/symbol
+    QTransform clipXf; // clip pixels -> canvas
 };
+// multiply layer alpha by item.clip (inherit alpha); no-op without clip
+QImage applyClipAlpha(QImage layer, const DrawItem &item);
 struct PlacedMarker { Marker marker; QTransform xf; QString nodeName; };
 void collectItems(Document &doc, const Symbol &sym, const QTransform &base, double opacity,
                   const QMap<QString, QString> &choices, int frame, int depth,
@@ -344,6 +364,20 @@ QImage renderModelImage(Document &doc, const Node &node, double scale,
 bool exportModelFrames(Document &doc, const Node &node, int frames,
                        const QString &outPath, QString *err,
                        QJsonObject *manifestOut = nullptr);
+// primitives + solid fill (parametric/manifest-only, no tiles, no file)
+Node makePrimitiveNode(const QString &kind, const QString &name = {});
+QRectF primitiveLocalBounds(const Node &node);
+QImage renderPrimitiveImage(Document &doc, const Node &node, double scale,
+                            QPointF *offsetOut = nullptr);
+int primitiveTriCount(const Node &node);
+Node makeFillNode(const QString &color, double w, double h, const QString &name = {});
+QRectF fillLocalBounds(const Node &node);
+QImage renderFillImage(const Node &node, double scale, QPointF *offsetOut = nullptr);
+// paintable mask (any node type; greyscale tiles in node-local coords)
+void ensureMask(Document &doc, Node &node); // materialise white mask over local bounds
+void paintMaskStamp(Document &doc, Node &node, QPointF localPos, double radius, int value);
+bool maskOp(Document &doc, Node &node, const QString &op, int value, QString *err);
+QImage maskThumbnail(Document &doc, const Node &node, int size = 28);
 QJsonObject exportDataJson(Document &doc, bool outlineText = false); // texts/shapes/fonts
 bool importSvg(Document &doc, Symbol &sym, const QString &path, QString *err,
                QJsonObject *report = nullptr);

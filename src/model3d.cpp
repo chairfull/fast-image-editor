@@ -21,10 +21,12 @@ struct MVert {
     float u = 0, v = 0;
     float r = 1, g = 1, b = 1, a = 1; // vertex colour x material base colour
     int tex = -1;
+    int face = -1; // primitive face index, -1 = model
     bool hasNormal = false;
 };
 struct Mesh {
     QVector<MVert> tris; // expanded triangles, 3 verts each
+    QVector<QPair<QVector3D, QVector3D>> edges; // primitive edge overlay
     QVector<QImage> textures;
     QVector3D boundsMin, boundsMax;
     QStringList unsupported;
@@ -610,7 +612,10 @@ Node makeModelNode(Document &doc, const QString &path, const QString &name,
 }
 
 bool relinkModel(Document &doc, Node &node, const QString &path, QString *err) {
-    if (node.type != "model") { if (err) *err = "select a model layer"; return false; }
+    if (node.type != "model" && node.type != "primitive") {
+        if (err) *err = "select a model or primitive layer";
+        return false;
+    }
     Node fresh = makeModelNode(doc, path, node.name, err);
     if (err && !err->isEmpty()) return false;
     node.modelPath = fresh.modelPath;
@@ -621,6 +626,147 @@ bool relinkModel(Document &doc, Node &node, const QString &path, QString *err) {
 
 QRectF modelLocalBounds(const Node &node) {
     return QRectF(0, 0, qMax(1.0, node.modelW), qMax(1.0, node.modelH));
+}
+
+// cull: 0 double-sided (models, hide-front room), 1 inside faces only
+// (flipped room/dome), 2 outside faces only (solid primitive)
+static QImage renderMeshImage(const Mesh &mesh, const Node &node, int w, int h,
+                              int cull, bool drawEdges) {
+    QVector3D center = (mesh.boundsMin + mesh.boundsMax) * 0.5f +
+                   QVector3D(float(node.camTargetX), float(node.camTargetY),
+                             float(node.camTargetZ));
+    float radius = qMax(1e-4f, (mesh.boundsMax - mesh.boundsMin).length() * 0.5f);
+    double fov = qBound(5.0, node.camFov, 120.0) * M_PI / 180.0;
+    double aspect = double(w) / h;
+    double fovH = 2 * std::atan(std::tan(fov / 2) * aspect);
+    double fitDist = radius / std::sin(qMin(fov, fovH) / 2) * 1.02;
+    double dist = node.camDist > 0 ? node.camDist : fitDist;
+    QVector3D eyeDir = dirFromYawPitch(node.camYaw, node.camPitch);
+    QVector3D eye = center + eyeDir * float(dist);
+    QVector3D forward = (center - eye).normalized();
+    QVector3D up0 = std::abs(forward.y()) > 0.99f ? QVector3D(0, 0, -1)
+                                               : QVector3D(0, 1, 0);
+    QVector3D right = QVector3D::crossProduct(forward, up0).normalized();
+    QVector3D up = QVector3D::crossProduct(right, forward);
+    QVector3D lightDir = dirFromYawPitch(node.lightYaw, node.lightPitch);
+    double focal = (h / 2.0) / std::tan(fov / 2);
+    double nearZ = qMax(1e-4, dist - radius * 1.5);
+
+    QImage img(w, h, QImage::Format_RGBA8888);
+    img.fill(Qt::transparent);
+    QVector<float> depth(w * h, 1e30f);
+
+    struct SV { double x, y, invZ, u, v, r, g, b, a; };
+    for (int t = 0; t + 2 < mesh.tris.size(); t += 3) {
+    if (cull != 0) {
+        QVector3D nAvg = mesh.tris[t].normal + mesh.tris[t + 1].normal +
+                         mesh.tris[t + 2].normal;
+        QVector3D centroid = (mesh.tris[t].pos + mesh.tris[t + 1].pos +
+                              mesh.tris[t + 2].pos) / 3.0f;
+        double facing = QVector3D::dotProduct(nAvg, eye - centroid);
+        if (cull == 1 && facing > 0) continue; // flipped: inside faces only
+        if (cull == 2 && facing < 0) continue; // solid: outside faces only
+    }
+    SV sv[3];
+    int tex = mesh.tris[t].tex;
+    bool behind = false;
+    for (int k = 0; k < 3; k++) {
+        const MVert &v = mesh.tris[t + k];
+        QVector3D rel = v.pos - eye;
+        double vx = QVector3D::dotProduct(rel, right);
+        double vy = QVector3D::dotProduct(rel, up);
+        double vz = QVector3D::dotProduct(rel, forward);
+        if (vz <= nearZ * 0.05) { behind = true; break; }
+        QVector3D n = v.normal;
+        if (QVector3D::dotProduct(n, eye - v.pos) < 0) n = -n; // double-sided
+        double diffuse = qMax(0.0f, QVector3D::dotProduct(n, lightDir));
+        double shade = qBound(0.0, node.ambient + node.lightIntensity * diffuse,
+                              1.5);
+        sv[k].x = w / 2.0 + vx * focal / vz;
+        sv[k].y = h / 2.0 - vy * focal / vz;
+        sv[k].invZ = 1.0 / vz;
+        sv[k].u = v.u; sv[k].v = v.v;
+        sv[k].r = qMin(1.0, v.r * shade);
+        sv[k].g = qMin(1.0, v.g * shade);
+        sv[k].b = qMin(1.0, v.b * shade);
+        sv[k].a = v.a;
+    }
+    if (behind) continue;
+    double minX = qMin(sv[0].x, qMin(sv[1].x, sv[2].x));
+    double maxX = qMax(sv[0].x, qMax(sv[1].x, sv[2].x));
+    double minY = qMin(sv[0].y, qMin(sv[1].y, sv[2].y));
+    double maxY = qMax(sv[0].y, qMax(sv[1].y, sv[2].y));
+    int x0 = qMax(0, int(std::floor(minX))), x1 = qMin(w - 1, int(std::ceil(maxX)));
+    int y0 = qMax(0, int(std::floor(minY))), y1 = qMin(h - 1, int(std::ceil(maxY)));
+    if (x0 > x1 || y0 > y1) continue;
+    double area = (sv[1].x - sv[0].x) * (sv[2].y - sv[0].y) -
+                  (sv[1].y - sv[0].y) * (sv[2].x - sv[0].x);
+    if (std::abs(area) < 1e-9) continue;
+    const QImage *texture =
+        tex >= 0 && tex < mesh.textures.size() ? &mesh.textures[tex] : nullptr;
+    for (int y = y0; y <= y1; y++) {
+        uchar *line = img.scanLine(y);
+        for (int x = x0; x <= x1; x++) {
+            double px = x + 0.5, py = y + 0.5;
+            double w0 = ((sv[1].x - px) * (sv[2].y - py) -
+                         (sv[1].y - py) * (sv[2].x - px)) / area;
+            double w1 = ((sv[2].x - px) * (sv[0].y - py) -
+                         (sv[2].y - py) * (sv[0].x - px)) / area;
+            double w2 = 1 - w0 - w1;
+            if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+            double invZ = w0 * sv[0].invZ + w1 * sv[1].invZ + w2 * sv[2].invZ;
+            float z = float(1.0 / invZ);
+            int di = y * w + x;
+            if (z >= depth[di]) continue;
+            auto interp = [&](double SV::*f) {
+                return (w0 * sv[0].*f * sv[0].invZ +
+                        w1 * sv[1].*f * sv[1].invZ +
+                        w2 * sv[2].*f * sv[2].invZ) / invZ;
+            };
+            double r = interp(&SV::r), g = interp(&SV::g),
+                   b = interp(&SV::b), a = interp(&SV::a);
+            if (texture) {
+                double u = interp(&SV::u), v = interp(&SV::v);
+                u = u - std::floor(u); v = v - std::floor(v);
+                int tx = qMin(texture->width() - 1, int(u * texture->width()));
+                int ty = qMin(texture->height() - 1, int(v * texture->height()));
+                const uchar *tp = texture->constScanLine(ty) + tx * 4;
+                r *= tp[0] / 255.0; g *= tp[1] / 255.0;
+                b *= tp[2] / 255.0; a *= tp[3] / 255.0;
+            }
+            if (a <= 0.004) continue;
+            if (a > 0.98) depth[di] = z;
+            uchar *dst = line + x * 4;
+            double da = dst[3] / 255.0;
+            double outA = a + da * (1 - a);
+            if (outA <= 0) continue;
+            dst[0] = uchar(qBound(0.0, (r * a + dst[0] / 255.0 * da * (1 - a)) / outA, 1.0) * 255);
+            dst[1] = uchar(qBound(0.0, (g * a + dst[1] / 255.0 * da * (1 - a)) / outA, 1.0) * 255);
+            dst[2] = uchar(qBound(0.0, (b * a + dst[2] / 255.0 * da * (1 - a)) / outA, 1.0) * 255);
+            dst[3] = uchar(outA * 255);
+        }
+    }
+}
+
+    if (drawEdges && !mesh.edges.isEmpty()) {
+        QPainter p(&img);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.setPen(QPen(QColor(20, 20, 20, 210), qMax(1.0, w / 420.0)));
+        auto project = [&](const QVector3D &pos, QPointF &out) {
+            QVector3D rel = pos - eye;
+            double vz = QVector3D::dotProduct(rel, forward);
+            if (vz <= nearZ * 0.05) return false;
+            out = {w / 2.0 + QVector3D::dotProduct(rel, right) * focal / vz,
+                   h / 2.0 - QVector3D::dotProduct(rel, up) * focal / vz};
+            return true;
+        };
+        for (auto &e : mesh.edges) {
+            QPointF a, b;
+            if (project(e.first, a) && project(e.second, b)) p.drawLine(a, b);
+        }
+        p.end();
+    }
+    return img;
 }
 
 QImage renderModelImage(Document &doc, const Node &node, double scale,
@@ -650,112 +796,171 @@ QImage renderModelImage(Document &doc, const Node &node, double scale,
     const Mesh &mesh = loadMesh(resolved);
     if (!mesh.ok) return placeholderImage(w, h);
 
-    QVector3D center = (mesh.boundsMin + mesh.boundsMax) * 0.5f +
-                       QVector3D(float(node.camTargetX), float(node.camTargetY),
-                                 float(node.camTargetZ));
-    float radius = qMax(1e-4f, (mesh.boundsMax - mesh.boundsMin).length() * 0.5f);
-    double fov = qBound(5.0, node.camFov, 120.0) * M_PI / 180.0;
-    double aspect = double(w) / h;
-    double fovH = 2 * std::atan(std::tan(fov / 2) * aspect);
-    double fitDist = radius / std::sin(qMin(fov, fovH) / 2) * 1.02;
-    double dist = node.camDist > 0 ? node.camDist : fitDist;
-    QVector3D eyeDir = dirFromYawPitch(node.camYaw, node.camPitch);
-    QVector3D eye = center + eyeDir * float(dist);
-    QVector3D forward = (center - eye).normalized();
-    QVector3D up0 = std::abs(forward.y()) > 0.99f ? QVector3D(0, 0, -1)
-                                                   : QVector3D(0, 1, 0);
-    QVector3D right = QVector3D::crossProduct(forward, up0).normalized();
-    QVector3D up = QVector3D::crossProduct(right, forward);
-    QVector3D lightDir = dirFromYawPitch(node.lightYaw, node.lightPitch);
-    double focal = (h / 2.0) / std::tan(fov / 2);
-    double nearZ = qMax(1e-4, dist - radius * 1.5);
+    QImage img = renderMeshImage(mesh, node, w, h, 0, false);
+    if (doc.modelRenderCache.size() > 64) doc.modelRenderCache.clear();
+    doc.modelRenderCache[key] = img;
+    return img;
+}
 
-    QImage img(w, h, QImage::Format_RGBA8888);
-    img.fill(Qt::transparent);
-    QVector<float> depth(w * h, 1e30f);
-
-    struct SV { double x, y, invZ, u, v, r, g, b, a; };
-    for (int t = 0; t + 2 < mesh.tris.size(); t += 3) {
-        SV sv[3];
-        int tex = mesh.tris[t].tex;
-        bool behind = false;
-        for (int k = 0; k < 3; k++) {
-            const MVert &v = mesh.tris[t + k];
-            QVector3D rel = v.pos - eye;
-            double vx = QVector3D::dotProduct(rel, right);
-            double vy = QVector3D::dotProduct(rel, up);
-            double vz = QVector3D::dotProduct(rel, forward);
-            if (vz <= nearZ * 0.05) { behind = true; break; }
-            QVector3D n = v.normal;
-            if (QVector3D::dotProduct(n, eye - v.pos) < 0) n = -n; // double-sided
-            double diffuse = qMax(0.0f, QVector3D::dotProduct(n, lightDir));
-            double shade = qBound(0.0, node.ambient + node.lightIntensity * diffuse,
-                                  1.5);
-            sv[k].x = w / 2.0 + vx * focal / vz;
-            sv[k].y = h / 2.0 - vy * focal / vz;
-            sv[k].invZ = 1.0 / vz;
-            sv[k].u = v.u; sv[k].v = v.v;
-            sv[k].r = qMin(1.0, v.r * shade);
-            sv[k].g = qMin(1.0, v.g * shade);
-            sv[k].b = qMin(1.0, v.b * shade);
-            sv[k].a = v.a;
+// ---- primitives: parametric generated mesh, manifest only, no file ----
+namespace {
+void primVert(Mesh &m, QVector3D pos, QVector3D normal, const QColor &c, int face,
+              bool hasNormal = true) {
+    MVert v;
+    v.pos = pos; v.normal = normal; v.hasNormal = hasNormal; v.face = face;
+    v.r = c.redF(); v.g = c.greenF(); v.b = c.blueF(); v.a = c.alphaF();
+    m.tris.append(v);
+}
+QColor faceColor(const Node &node, int face) {
+    if (face >= 0 && face < node.faceColors.size() &&
+        !node.faceColors[face].isEmpty())
+        return QColor(node.faceColors[face]);
+    return QColor(node.primColor);
+}
+Mesh buildPrimitiveMesh(const Node &node) {
+    Mesh m;
+    m.format = "primitive";
+    float hx = float(qMax(0.01, node.primW) / 2), hy = float(qMax(0.01, node.primH) / 2),
+          hz = float(qMax(0.01, node.primD) / 2);
+    int seg = qBound(3, node.primSegments, 256);
+    int rings = qBound(2, node.primRings, 128);
+    if (node.primKind == "box") {
+        struct Face { QVector3D n; QVector3D c[4]; };
+        QVector<Face> faces = {
+            {{1, 0, 0}, {{hx, -hy, hz}, {hx, -hy, -hz}, {hx, hy, -hz}, {hx, hy, hz}}},
+            {{-1, 0, 0}, {{-hx, -hy, -hz}, {-hx, -hy, hz}, {-hx, hy, hz}, {-hx, hy, -hz}}},
+            {{0, 1, 0}, {{-hx, hy, hz}, {hx, hy, hz}, {hx, hy, -hz}, {-hx, hy, -hz}}},
+            {{0, -1, 0}, {{-hx, -hy, -hz}, {hx, -hy, -hz}, {hx, -hy, hz}, {-hx, -hy, hz}}},
+            {{0, 0, 1}, {{-hx, -hy, hz}, {hx, -hy, hz}, {hx, hy, hz}, {-hx, hy, hz}}},
+            {{0, 0, -1}, {{hx, -hy, -hz}, {-hx, -hy, -hz}, {-hx, hy, -hz}, {hx, hy, -hz}}},
+        };
+        for (int i = 0; i < 6; i++) {
+            if (i == 4 && node.primHideFront) continue; // +Z front: dollhouse view
+            QColor c = faceColor(node, i);
+            for (int k : {0, 1, 2, 0, 2, 3})
+                primVert(m, faces[i].c[k], faces[i].n, c, i);
         }
-        if (behind) continue;
-        double minX = qMin(sv[0].x, qMin(sv[1].x, sv[2].x));
-        double maxX = qMax(sv[0].x, qMax(sv[1].x, sv[2].x));
-        double minY = qMin(sv[0].y, qMin(sv[1].y, sv[2].y));
-        double maxY = qMax(sv[0].y, qMax(sv[1].y, sv[2].y));
-        int x0 = qMax(0, int(std::floor(minX))), x1 = qMin(w - 1, int(std::ceil(maxX)));
-        int y0 = qMax(0, int(std::floor(minY))), y1 = qMin(h - 1, int(std::ceil(maxY)));
-        if (x0 > x1 || y0 > y1) continue;
-        double area = (sv[1].x - sv[0].x) * (sv[2].y - sv[0].y) -
-                      (sv[1].y - sv[0].y) * (sv[2].x - sv[0].x);
-        if (std::abs(area) < 1e-9) continue;
-        const QImage *texture =
-            tex >= 0 && tex < mesh.textures.size() ? &mesh.textures[tex] : nullptr;
-        for (int y = y0; y <= y1; y++) {
-            uchar *line = img.scanLine(y);
-            for (int x = x0; x <= x1; x++) {
-                double px = x + 0.5, py = y + 0.5;
-                double w0 = ((sv[1].x - px) * (sv[2].y - py) -
-                             (sv[1].y - py) * (sv[2].x - px)) / area;
-                double w1 = ((sv[2].x - px) * (sv[0].y - py) -
-                             (sv[2].y - py) * (sv[0].x - px)) / area;
-                double w2 = 1 - w0 - w1;
-                if (w0 < 0 || w1 < 0 || w2 < 0) continue;
-                double invZ = w0 * sv[0].invZ + w1 * sv[1].invZ + w2 * sv[2].invZ;
-                float z = float(1.0 / invZ);
-                int di = y * w + x;
-                if (z >= depth[di]) continue;
-                auto interp = [&](double SV::*f) {
-                    return (w0 * sv[0].*f * sv[0].invZ +
-                            w1 * sv[1].*f * sv[1].invZ +
-                            w2 * sv[2].*f * sv[2].invZ) / invZ;
-                };
-                double r = interp(&SV::r), g = interp(&SV::g),
-                       b = interp(&SV::b), a = interp(&SV::a);
-                if (texture) {
-                    double u = interp(&SV::u), v = interp(&SV::v);
-                    u = u - std::floor(u); v = v - std::floor(v);
-                    int tx = qMin(texture->width() - 1, int(u * texture->width()));
-                    int ty = qMin(texture->height() - 1, int(v * texture->height()));
-                    const uchar *tp = texture->constScanLine(ty) + tx * 4;
-                    r *= tp[0] / 255.0; g *= tp[1] / 255.0;
-                    b *= tp[2] / 255.0; a *= tp[3] / 255.0;
-                }
-                if (a <= 0.004) continue;
-                if (a > 0.98) depth[di] = z;
-                uchar *dst = line + x * 4;
-                double da = dst[3] / 255.0;
-                double outA = a + da * (1 - a);
-                if (outA <= 0) continue;
-                dst[0] = uchar(qBound(0.0, (r * a + dst[0] / 255.0 * da * (1 - a)) / outA, 1.0) * 255);
-                dst[1] = uchar(qBound(0.0, (g * a + dst[1] / 255.0 * da * (1 - a)) / outA, 1.0) * 255);
-                dst[2] = uchar(qBound(0.0, (b * a + dst[2] / 255.0 * da * (1 - a)) / outA, 1.0) * 255);
-                dst[3] = uchar(outA * 255);
+        QVector3D v[8] = {{-hx, -hy, -hz}, {hx, -hy, -hz}, {hx, hy, -hz},
+                          {-hx, hy, -hz}, {-hx, -hy, hz},  {hx, -hy, hz},
+                          {hx, hy, hz},   {-hx, hy, hz}};
+        int e[12][2] = {{0,1},{1,2},{2,3},{3,0},{4,5},{5,6},{6,7},{7,4},
+                        {0,4},{1,5},{2,6},{3,7}};
+        for (auto &pr : e) m.edges.append({v[pr[0]], v[pr[1]]});
+    } else if (node.primKind == "sphere") {
+        QColor c = QColor(node.primColor);
+        auto pt = [&](int ring, int s) {
+            double phi = M_PI * ring / rings;         // 0 top .. pi bottom
+            double th = 2 * M_PI * s / seg;
+            return QVector3D(float(hx * std::sin(phi) * std::sin(th)),
+                             float(hy * std::cos(phi)),
+                             float(hz * std::sin(phi) * std::cos(th)));
+        };
+        auto nrm = [&](QVector3D p) {
+            return QVector3D(float(p.x() / (hx * hx)), float(p.y() / (hy * hy)),
+                             float(p.z() / (hz * hz))).normalized();
+        };
+        for (int r = 0; r < rings; r++)
+            for (int s = 0; s < seg; s++) {
+                QVector3D a = pt(r, s), b = pt(r, s + 1), cc = pt(r + 1, s + 1),
+                          d = pt(r + 1, s);
+                for (auto &p : {a, d, cc, a, cc, b})
+                    primVert(m, p, nrm(p), c, -1, node.primSmooth);
             }
+        for (int s = 0; s < seg; s++) {
+            double t0 = 2 * M_PI * s / seg, t1 = 2 * M_PI * (s + 1) / seg;
+            m.edges.append({{float(hx * std::sin(t0)), 0, float(hz * std::cos(t0))},
+                            {float(hx * std::sin(t1)), 0, float(hz * std::cos(t1))}});
+            double p0 = M_PI * s / seg, p1 = M_PI * (s + 1) / seg;
+            m.edges.append({{0, float(hy * std::cos(p0)), float(hz * std::sin(p0))},
+                            {0, float(hy * std::cos(p1)), float(hz * std::sin(p1))}});
+            m.edges.append({{float(hx * std::sin(p0)), float(hy * std::cos(p0)), 0},
+                            {float(hx * std::sin(p1)), float(hy * std::cos(p1)), 0}});
+        }
+    } else { // cylinder | cone
+        bool cone = node.primKind == "cone";
+        QColor side = QColor(node.primColor);
+        auto ringPt = [&](double y, double scale, int s) {
+            double th = 2 * M_PI * s / seg;
+            return QVector3D(float(hx * scale * std::sin(th)), float(y),
+                             float(hz * scale * std::cos(th)));
+        };
+        for (int s = 0; s < seg; s++) {
+            QVector3D a = ringPt(-hy, 1, s), b = ringPt(-hy, 1, s + 1);
+            QVector3D cc = cone ? QVector3D(0, float(hy), 0) : ringPt(hy, 1, s + 1);
+            QVector3D d = cone ? QVector3D(0, float(hy), 0) : ringPt(hy, 1, s);
+            auto sn = [&](QVector3D p) {
+                QVector3D n(float(p.x() / (hx * hx)), cone ? float(0.5 / hy) : 0.0f,
+                            float(p.z() / (hz * hz)));
+                return n.normalized();
+            };
+            QVector<QVector3D> quad = cone ? QVector<QVector3D>{a, b, cc}
+                                           : QVector<QVector3D>{a, b, cc, a, cc, d};
+            for (auto &p : quad) primVert(m, p, sn(p), side, -1, node.primSmooth);
+            // caps: bottom always, top for cylinder
+            primVert(m, {0, float(-hy), 0}, {0, -1, 0}, faceColor(node, 3), 3);
+            primVert(m, b, {0, -1, 0}, faceColor(node, 3), 3);
+            primVert(m, a, {0, -1, 0}, faceColor(node, 3), 3);
+            if (!cone) {
+                primVert(m, {0, float(hy), 0}, {0, 1, 0}, faceColor(node, 2), 2);
+                primVert(m, d, {0, 1, 0}, faceColor(node, 2), 2);
+                primVert(m, cc, {0, 1, 0}, faceColor(node, 2), 2);
+            }
+            m.edges.append({a, b});
+            if (!cone) m.edges.append({d, cc});
+            if (s % qMax(1, seg / 4) == 0) m.edges.append({a, cc});
         }
     }
+    finishMesh(m);
+    return m;
+}
+} // namespace
+
+Node makePrimitiveNode(const QString &kind, const QString &name) {
+    Node n;
+    n.id = newId();
+    n.type = "primitive";
+    n.primKind = QStringList{"box", "sphere", "cylinder", "cone"}.contains(kind)
+                     ? kind : "box";
+    n.name = name.isEmpty() ? n.primKind : name;
+    n.modelW = 420; n.modelH = 340;
+    n.camYaw = -35; n.camPitch = 20; n.camFov = 40;
+    if (n.primKind == "box")
+        n.faceColors = {"#c96f4a", "#4a7bc9", "#d9d3c3",
+                        "#5a5348", "#7bc94a", "#b8b0a4"}; // R L top bottom front back
+    return n;
+}
+QRectF primitiveLocalBounds(const Node &node) {
+    return QRectF(0, 0, qMax(1.0, node.modelW), qMax(1.0, node.modelH));
+}
+int primitiveTriCount(const Node &node) {
+    return int(buildPrimitiveMesh(node).tris.size()) / 3;
+}
+QImage renderPrimitiveImage(Document &doc, const Node &node, double scale,
+                            QPointF *offsetOut) {
+    if (offsetOut) *offsetOut = {0, 0};
+    int w = qMax(1, int(std::round(node.modelW * scale)));
+    int h = qMax(1, int(std::round(node.modelH * scale)));
+    QString key = QString("prim|%1|%2|%3|%4|%5|%6|%7|%8|%9|%10|%11|%12|%13|%14|%15|%16|%17|%18|%19x%20")
+                      .arg(node.primKind).arg(node.primW).arg(node.primH)
+                      .arg(node.primD).arg(node.primColor)
+                      .arg(node.faceColors.join(","))
+                      .arg(node.primFlipped).arg(node.primHideFront)
+                      .arg(node.primEdges).arg(node.primSmooth)
+                      .arg(node.primSegments).arg(node.primRings)
+                      .arg(node.camYaw, 0, 'f', 2).arg(node.camPitch, 0, 'f', 2)
+                      .arg(node.camDist, 0, 'f', 4).arg(node.camFov, 0, 'f', 2)
+                      .arg(node.lightYaw, 0, 'f', 1).arg(node.lightPitch, 0, 'f', 1)
+                      .arg(w).arg(h) +
+                  QString("|%1|%2|%3|%4|%5")
+                      .arg(node.lightIntensity, 0, 'f', 3).arg(node.ambient, 0, 'f', 3)
+                      .arg(node.camTargetX).arg(node.camTargetY).arg(node.camTargetZ);
+    auto cached = doc.modelRenderCache.find(key);
+    if (cached != doc.modelRenderCache.end()) return cached.value();
+    Mesh mesh = buildPrimitiveMesh(node);
+    // flipped = inside faces (room/dome); hide-front = double-sided dollhouse;
+    // otherwise solid outside faces
+    int cull = node.primFlipped ? 1 : node.primHideFront ? 0 : 2;
+    QImage img = renderMeshImage(mesh, node, w, h, cull, node.primEdges);
     if (doc.modelRenderCache.size() > 64) doc.modelRenderCache.clear();
     doc.modelRenderCache[key] = img;
     return img;
@@ -764,7 +969,10 @@ QImage renderModelImage(Document &doc, const Node &node, double scale,
 bool exportModelFrames(Document &doc, const Node &node, int frames,
                        const QString &outPath, QString *err,
                        QJsonObject *manifestOut) {
-    if (node.type != "model") { if (err) *err = "select a model layer"; return false; }
+    if (node.type != "model" && node.type != "primitive") {
+        if (err) *err = "select a model or primitive layer";
+        return false;
+    }
     frames = qBound(1, frames, 360);
     int fw = qMax(1, int(std::round(node.modelW)));
     int fh = qMax(1, int(std::round(node.modelH)));
@@ -776,7 +984,9 @@ bool exportModelFrames(Document &doc, const Node &node, int frames,
     for (int i = 0; i < frames; i++) {
         Node copy = node;
         copy.camYaw = node.camYaw + 360.0 * i / frames;
-        QImage frame = renderModelImage(doc, copy, 1.0);
+        QImage frame = node.type == "primitive"
+                           ? renderPrimitiveImage(doc, copy, 1.0)
+                           : renderModelImage(doc, copy, 1.0);
         p.drawImage(i * fw, 0, frame);
         QRect bbox = alphaBBox(frame);
         frameArr.append(QJsonObject{
@@ -800,12 +1010,20 @@ bool exportModelFrames(Document &doc, const Node &node, int frames,
                               {"intensity", node.lightIntensity},
                               {"ambient", node.ambient}}},
         {"frame_w", fw}, {"frame_h", fh}, {"frames", frameArr},
-        {"triangles", info.triCount},
+        {"triangles", node.type == "primitive" ? primitiveTriCount(node)
+                                               : info.triCount},
         {"bounds3d", QJsonObject{
             {"min", QJsonArray{info.boundsMin.x(), info.boundsMin.y(), info.boundsMin.z()}},
             {"max", QJsonArray{info.boundsMax.x(), info.boundsMax.y(), info.boundsMax.z()}}}}};
     if (!info.unsupported.isEmpty())
         manifest["unsupported"] = QJsonArray::fromStringList(info.unsupported);
+    if (node.type == "primitive")
+        manifest["primitive"] = QJsonObject{
+            {"kind", node.primKind},
+            {"prim_size", QJsonArray{node.primW, node.primH, node.primD}},
+            {"color", node.primColor},
+            {"face_colors", QJsonArray::fromStringList(node.faceColors)},
+            {"flipped", node.primFlipped}, {"hide_front", node.primHideFront}};
     QString manifestPath = outPath + ".json";
     QFile mf(manifestPath);
     if (mf.open(QIODevice::WriteOnly))

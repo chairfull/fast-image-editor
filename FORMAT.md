@@ -68,14 +68,18 @@ Symbol: `{id, name, w, h, nodes[], variant_groups[], clips[]}`.
 Root symbol = canvas.
 
 Node: `{id, name, type, visible, opacity, blend, export, tags, x, y,
-scale, rotation, flip, frame, variant_group, variant_option, filters[]}`
-plus per type:
+scale, rotation, flip, frame, variant_group, variant_option, filters[],
+inherit_alpha?, alpha_lock?, mask_tiles/mask_enabled/mask_invert?}`
+plus per type. `inherit_alpha` clips the node to the alpha of everything
+below it in the same group/symbol (Krita inherit alpha; data-only areas
+don't clip, blend modes accumulate as SourceOver alpha). `alpha_lock`
+preserves transparency while painting (raster). Mask tiles are greyscale
+in node-local coords, any node type; missing tile = reveal (white).
 
 - `raster`: `tiles{"tx,ty": hash}`, `content[w,h]`, optional
   `source/source_hash/linked`, `source_blob/source_format/source_quality`,
   `source_orig[w,h]`, `delta_tiles{}`, `islands[{x,y,w,h,hash,contour,
-  alpha_contour}]`, `mask_tiles/mask_enabled/mask_invert`,
-  `storage` (absent = inherit document default)
+  alpha_contour}]`, `storage` (absent = inherit document default)
 - `group`: `children[]` — one level only; children are flat nodes.
   Deeper structure is a symbol (named, reusable, own size/origin/variants/
   clips, edited in its own tab). Group = local organisation: fold,
@@ -122,6 +126,18 @@ insert and load, cycle path reported. Render depth cap 16.
   add status ok/missing/hash-mismatch/error, triangles, bounds3d,
   unsupported features). Renders to an image (cached by
   hash/camera/light/size), then the normal 2D pipeline applies.
+- Primitive node: `primitive` (box|sphere|cylinder|cone), `prim_size[W,H,D]`
+  (sphere/cylinder/cone: W = diameter, H = height), `color`,
+  `face_colors[6]` (box right/left/top/bottom/front/back), `flipped`
+  (inside faces: room interior/dome), `hide_front` (box dollhouse),
+  `edges`, `smooth`, `segments`/`rings`, plus model `size/camera/light`.
+  Parametric mesh generated at render, cached; turntable export works.
+  Colour only, no face textures.
+- Fill node: `color` (+`fill2` 2-stop gradient), `size[w,h]`. One colour,
+  manifest only, no tiles/blob; renders crisp at any scale.
+- Doc palette: top-level `palette[]` of colours, only when stored in doc
+  (GUI `in doc` toggle / `palette` CLI); otherwise palette + recents live
+  in QSettings, never in the file.
 - Perspective: `perspective{corners[4] (node-local, TL TR BR BL),
   tilt_x, tilt_y, distance}` on any visual node/group/instance. Corners
   authoritative; tilt regenerates them from local bounds. No scene
@@ -131,7 +147,7 @@ insert and load, cycle path reported. Render depth cap 16.
 - Flatten: PNG/WebP.
 - Separate: trimmed PNG per unit + `manifest.json` (trim, origin offset,
   markers in unit coords, variant groups, clips, stamps, texts, shapes,
-  fonts, models, perspectives). Separate node =
+  fonts, models, primitives, fills, palette, perspectives). Separate node =
   whole subtree one unit; flatten merges into the parent unit; inherit
   group recurses so separate children still split out; omit/data no image.
   A variant-assigned unit renders with its own option selected.

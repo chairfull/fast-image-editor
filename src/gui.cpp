@@ -49,6 +49,8 @@
 #include <QDrag>
 #include <QPixmap>
 #include <QJsonDocument>
+#include <QSettings>
+#include <QGridLayout>
 #include <QFontDatabase>
 #include <QPlainTextEdit>
 #include <cmath>
@@ -67,6 +69,9 @@ void main(){ vUv=uv; vPos=pos; gl_Position=uMat*vec4(pos,0.,1.); }
 static const char *PLAIN_FRAG = R"(
 #version 330 core
 uniform sampler2D uTex;
+uniform sampler2D uClip;
+uniform mat4 uClipMat;
+uniform int uHasClip;
 uniform float uOpacity;
 uniform int uChecker;
 in vec2 vUv;
@@ -78,7 +83,15 @@ void main(){
     frag=vec4(vec3(.28+.10*c),1.);
   }else{
     vec4 col=texture(uTex,vUv);
-    frag=vec4(col.rgb,col.a*uOpacity);
+    float a=col.a*uOpacity;
+    if(uHasClip==1){
+      vec4 cp=uClipMat*vec4(vPos,0.,1.);
+      vec2 cuv=cp.xy/cp.w;
+      float ca=(cuv.x<0.||cuv.x>1.||cuv.y<0.||cuv.y>1.)
+                   ? 0. : texture(uClip,cuv).a;
+      a*=ca;
+    }
+    frag=vec4(col.rgb,a);
   }
 }
 )";
@@ -244,15 +257,35 @@ class Canvas;
 class LayerList : public QListWidget {
 public:
     std::function<void(const QStringList &, int, int)> onDrop; // ids, row, 0 above/1 on/2 below
+    std::function<void(const QColor &, int)> onColorDrop; // palette colour, row
     explicit LayerList(QWidget *p) : QListWidget(p) {
         setSelectionMode(QAbstractItemView::ExtendedSelection);
         setDragEnabled(true);
         setAcceptDrops(true);
         setDragDropMode(QAbstractItemView::InternalMove);
         setDefaultDropAction(Qt::MoveAction);
+        setIconSize(QSize(28, 28));
     }
 protected:
+    void dragEnterEvent(QDragEnterEvent *e) override {
+        if (e->mimeData()->text().startsWith("photon-color:"))
+            e->acceptProposedAction();
+        else QListWidget::dragEnterEvent(e);
+    }
+    void dragMoveEvent(QDragMoveEvent *e) override {
+        if (e->mimeData()->text().startsWith("photon-color:"))
+            e->acceptProposedAction();
+        else QListWidget::dragMoveEvent(e);
+    }
     void dropEvent(QDropEvent *e) override {
+        if (e->mimeData()->text().startsWith("photon-color:")) {
+            QColor c(e->mimeData()->text().mid(13));
+            QListWidgetItem *target = itemAt(e->position().toPoint());
+            e->acceptProposedAction();
+            if (onColorDrop && c.isValid())
+                onColorDrop(c, target ? row(target) : -1);
+            return;
+        }
         QStringList ids;
         for (auto *item : selectedItems()) ids.append(item->data(Qt::UserRole).toString());
         QListWidgetItem *target = itemAt(e->position().toPoint());
@@ -279,6 +312,41 @@ protected:
         if (!items.isEmpty())
             m->setText("photon-symbol:" + items[0]->data(Qt::UserRole).toString());
         return m;
+    }
+};
+// palette swatch: click = foreground, drag = solid fill layer / recolour
+class Swatch : public QPushButton {
+public:
+    QColor col;
+    QPoint pressPos;
+    explicit Swatch(const QColor &c, QWidget *p) : QPushButton(p), col(c) {
+        setFixedSize(20, 20);
+        setToolTip(c.name(QColor::HexArgb) +
+                   " — click: foreground, drag: fill layer, right-click: edit/remove");
+        setStyleSheet(QString("background:%1;border:1px solid #555").arg(c.name()));
+        setContextMenuPolicy(Qt::CustomContextMenu);
+    }
+protected:
+    void mousePressEvent(QMouseEvent *e) override {
+        pressPos = e->pos();
+        QPushButton::mousePressEvent(e);
+    }
+    void mouseMoveEvent(QMouseEvent *e) override {
+        if ((e->buttons() & Qt::LeftButton) &&
+            (e->pos() - pressPos).manhattanLength() > 8) {
+            auto *mime = new QMimeData();
+            mime->setText("photon-color:" + col.name(QColor::HexArgb));
+            mime->setColorData(col);
+            auto *drag = new QDrag(this);
+            drag->setMimeData(mime);
+            QPixmap pm(20, 20);
+            pm.fill(col);
+            drag->setPixmap(pm);
+            drag->exec(Qt::CopyAction);
+            setDown(false);
+            return;
+        }
+        QPushButton::mouseMoveEvent(e);
     }
 };
 class MainWin : public QMainWindow {
@@ -312,6 +380,11 @@ public:
     QHash<QString, QPixmap> thumbCache;
     QPushButton *colorBtn = nullptr;
     QVector<QPushButton *> toolBtns;
+    QWidget *paletteBox = nullptr;
+    QGridLayout *paletteGrid = nullptr;
+    QCheckBox *paletteInDoc = nullptr;
+    QStringList recents; // recent foreground colours (QSettings)
+    bool paintMask = false; // brush/erase/fill paint the selected node's mask
     QTimer *wsTimer = nullptr;
     GuiOptions opts;
     bool firstFrameDone = false;
@@ -433,6 +506,14 @@ public:
     void playToggle();
     void playStep();
     void dropLayers(const QStringList &ids, int row, int where);
+    void setForeground(const QColor &c, bool remember = true);
+    QStringList paletteColors();
+    void savePalette(const QStringList &colors);
+    void refreshPalette();
+    void addFillLayer(const QColor &c, const QString &groupId = {},
+                      const QString &afterId = {});
+    void dropColorOnLayers(const QColor &c, int row);
+    void addPrimitive(const QString &kind);
 protected:
     void closeEvent(QCloseEvent *e) override;
     void keyPressEvent(QKeyEvent *e) override;
@@ -561,6 +642,7 @@ protected:
         toNdc.scale(2.0 / width(), -2.0 / height());
         plain.bind();
         plain.setUniformValue("uChecker", 1);
+        plain.setUniformValue("uHasClip", 0);
         plain.setUniformValue("uOpacity", 1.0f);
         plain.setUniformValue("uMat", matFromTransform(toNdc) * matFromTransform(view));
         glDisable(GL_BLEND);
@@ -592,6 +674,20 @@ protected:
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, tex);
             plain.setUniformValue("uTex", 0);
+            if (!it.clip.isNull()) { // inherit alpha clip (below-alpha)
+                bool ok = false;
+                QTransform toClip = it.xf * it.clipXf.inverted(&ok) *
+                    QTransform::fromScale(1.0 / it.clip.width(),
+                                          1.0 / it.clip.height());
+                plain.setUniformValue("uHasClip", ok ? 1 : 0);
+                plain.setUniformValue("uClipMat", matFromTransform(toClip));
+                glActiveTexture(GL_TEXTURE1);
+                glBindTexture(GL_TEXTURE_2D, textureFor(it.clip));
+                plain.setUniformValue("uClip", 1);
+                glActiveTexture(GL_TEXTURE0);
+            } else {
+                plain.setUniformValue("uHasClip", 0);
+            }
             plain.setUniformValue("uOpacity", float(it.opacity * (it.dataOnly ? 0.45 : 1.0)));
             glEnable(GL_BLEND);
             setBlend(it.blend);
@@ -957,6 +1053,12 @@ protected:
         }
         if (win->tool == TBrush || win->tool == TEraser) {
             Node *n = win->selectedNode();
+            if (win->paintMask && n && !n->maskTiles.isEmpty()) {
+                win->snapshot();
+                painting = true;
+                paintAt(c);
+                return;
+            }
             if (!n || n->type != "raster") {
                 if (Node *picked = pickNode(c)) { selectNode(picked); n = picked; }
             }
@@ -969,11 +1071,22 @@ protected:
         }
         if (win->tool == TFill) {
             Node *n = win->selectedNode();
-            if (n && n->type == "raster") { win->snapshot(); floodFill(n, c); }
+            if (win->paintMask && n && !n->maskTiles.isEmpty()) {
+                win->snapshot();
+                QString e;
+                maskOp(win->doc(), *n, "fill",
+                       int(win->color.lightnessF() * 255), &e);
+                refreshItems();
+                win->refreshNodeProps();
+                win->refreshLayers();
+            } else if (n && n->type == "raster") {
+                win->snapshot(); floodFill(n, c);
+            }
             return;
         }
         if (win->tool == TMove && (e->modifiers() & Qt::ControlModifier)) {
-            if (Node *picked = pickNode(c); picked && picked->type == "model") {
+            if (Node *picked = pickNode(c);
+                picked && (picked->type == "model" || picked->type == "primitive")) {
                 selectNode(picked);
                 win->snapshot();
                 orbiting = true;
@@ -1008,7 +1121,11 @@ protected:
         QPointF local = toNodeLocal(n, canvasPos, &ok);
         if (!ok) return;
         double r = win->brushSize / 2 / qMax(0.01, qAbs(n->scaleX));
-        paintStamp(win->doc(), *n, local, r, win->color, win->tool == TEraser);
+        if (win->paintMask && !n->maskTiles.isEmpty())
+            paintMaskStamp(win->doc(), *n, local, r,
+                           win->tool == TEraser ? 255 : 0);
+        else
+            paintStamp(win->doc(), *n, local, r, win->color, win->tool == TEraser);
         refreshItems();
     }
     void floodFill(Node *n, QPointF canvasPos) {
@@ -1139,10 +1256,31 @@ protected:
     }
     void dragEnterEvent(QDragEnterEvent *e) override {
         if (e->mimeData()->hasUrls() ||
-            e->mimeData()->text().startsWith("photon-symbol:"))
+            e->mimeData()->text().startsWith("photon-symbol:") ||
+            e->mimeData()->text().startsWith("photon-color:"))
             e->acceptProposedAction();
     }
     void dropEvent(QDropEvent *e) override {
+        if (e->mimeData()->text().startsWith("photon-color:")) {
+            QColor c(e->mimeData()->text().mid(13));
+            QPointF cpos = toCanvas(e->position());
+            Node *picked = pickNode(cpos);
+            if (picked && (picked->type == "fill" || picked->type == "shape" ||
+                           picked->type == "text")) {
+                win->snapshot();
+                if (picked->type == "text") picked->textColor = c.name(QColor::HexArgb);
+                else picked->fill = c.name(QColor::HexArgb);
+                win->selected = picked->id;
+                win->wsChanged();
+                win->refreshAll();
+            } else if (picked && picked->type == "group") {
+                win->addFillLayer(c, picked->id);
+            } else {
+                win->addFillLayer(c);
+            }
+            e->acceptProposedAction();
+            return;
+        }
         if (e->mimeData()->text().startsWith("photon-symbol:")) {
             QString sid = e->mimeData()->text().mid(14);
             QPointF c = toCanvas(e->position());
@@ -1538,6 +1676,171 @@ QString MainWin::librarySymbolId() {
     if (!libraryList || !libraryList->currentItem()) return {};
     return libraryList->currentItem()->data(Qt::UserRole).toString();
 }
+void MainWin::setForeground(const QColor &c, bool remember) {
+    if (!c.isValid()) return;
+    color = c;
+    if (colorBtn)
+        colorBtn->setStyleSheet(QString("background:%1;color:%2")
+                                    .arg(c.name(), c.lightness() < 128 ? "#fff" : "#000"));
+    if (remember) {
+        QString hex = c.name(QColor::HexArgb);
+        recents.removeAll(hex);
+        recents.prepend(hex);
+        while (recents.size() > 12) recents.removeLast();
+        QSettings().setValue("palette/recents", recents);
+        refreshPalette();
+    }
+    wsChanged();
+}
+static QStringList defaultPalette() {
+    return {"#1e1e1e", "#ffffff", "#c0392b", "#e67e22", "#f1c40f", "#27ae60",
+            "#16a085", "#2980b9", "#8e44ad", "#d6336c", "#7f8c8d", "#b8b0a4",
+            "#5a5348", "#2a3a5a", "#7bc94a", "#4a7bc9"};
+}
+QStringList MainWin::paletteColors() {
+    if (!doc().palette.isEmpty()) return doc().palette;
+    QStringList saved = QSettings().value("palette/colors").toStringList();
+    return saved.isEmpty() ? defaultPalette() : saved;
+}
+void MainWin::savePalette(const QStringList &colors) {
+    if (paletteInDoc && paletteInDoc->isChecked()) {
+        snapshot();
+        doc().palette = colors;
+        touch();
+    } else {
+        if (!doc().palette.isEmpty()) { snapshot(); doc().palette.clear(); touch(); }
+        QSettings().setValue("palette/colors", colors);
+    }
+    refreshPalette();
+}
+void MainWin::refreshPalette() {
+    if (!paletteGrid) return;
+    QLayoutItem *child;
+    while ((child = paletteGrid->takeAt(0)) != nullptr) {
+        if (child->widget()) { child->widget()->hide(); child->widget()->deleteLater(); }
+        delete child;
+    }
+    if (paletteInDoc) {
+        paletteInDoc->blockSignals(true);
+        paletteInDoc->setChecked(!doc().palette.isEmpty());
+        paletteInDoc->blockSignals(false);
+    }
+    int col = 0, row = 0;
+    auto addSwatch = [&](const QColor &c, bool editable) {
+        auto *sw = new Swatch(c, paletteBox);
+        connect(sw, &QPushButton::clicked, this, [this, c]() { setForeground(c); });
+        if (editable) {
+            connect(sw, &QWidget::customContextMenuRequested, this,
+                    [this, c](const QPoint &pos) {
+                        QMenu menu(this);
+                        menu.addAction("Edit…", this, [this, c]() {
+                            QColor nc = QColorDialog::getColor(
+                                c, this, "Colour", QColorDialog::ShowAlphaChannel);
+                            if (!nc.isValid()) return;
+                            QStringList colors = paletteColors();
+                            int i = colors.indexOf(c.name(QColor::HexArgb));
+                            if (i < 0) i = colors.indexOf(c.name());
+                            if (i >= 0) colors[i] = nc.name(QColor::HexArgb);
+                            savePalette(colors);
+                        });
+                        menu.addAction("Remove", this, [this, c]() {
+                            QStringList colors = paletteColors();
+                            colors.removeAll(c.name(QColor::HexArgb));
+                            colors.removeAll(c.name());
+                            savePalette(colors);
+                        });
+                        menu.exec(QCursor::pos());
+                        Q_UNUSED(pos);
+                    });
+        }
+        paletteGrid->addWidget(sw, row, col);
+        if (++col >= 12) { col = 0; row++; }
+    };
+    for (auto &hex : paletteColors()) addSwatch(QColor(hex), true);
+    if (!recents.isEmpty()) {
+        col = 0; row++;
+        for (auto &hex : recents) addSwatch(QColor(hex), false);
+    }
+    // colours used in doc (fill/shape/text/primitive), drag or click
+    QSet<QString> used;
+    std::function<void(const QVector<Node> &)> walk = [&](const QVector<Node> &ns) {
+        for (auto &n : ns) {
+            if (n.type == "fill" || n.type == "shape") used.insert(n.fill);
+            if (n.type == "text") used.insert(n.textColor);
+            if (n.type == "primitive") {
+                used.insert(n.primColor);
+                for (auto &f : n.faceColors) used.insert(f);
+            }
+            walk(n.children);
+        }
+    };
+    for (auto &s : doc().symbols) walk(s.nodes);
+    used.remove(""); used.remove("none");
+    if (!used.isEmpty()) {
+        col = 0; row++;
+        QStringList sorted(used.begin(), used.end());
+        sorted.sort();
+        for (auto &hex : sorted.mid(0, 24)) addSwatch(QColor(hex), false);
+    }
+}
+void MainWin::addFillLayer(const QColor &c, const QString &groupId,
+                           const QString &afterId) {
+    snapshot();
+    Node n = makeFillNode(c.name(QColor::HexArgb), viewW(), viewH());
+    Symbol *sym = viewSym();
+    if (!groupId.isEmpty()) {
+        if (Node *g = findNode(*sym, groupId); g && g->type == "group")
+            g->children.append(n);
+        else sym->nodes.append(n);
+    } else if (!afterId.isEmpty()) {
+        Node *parentGroup = nullptr;
+        QVector<Node> *list = parentList(*sym, afterId, &parentGroup);
+        if (!list) list = &sym->nodes;
+        int at = int(list->size());
+        for (int i = 0; i < list->size(); i++)
+            if ((*list)[i].id == afterId) at = i + 1;
+        list->insert(at, n);
+    } else {
+        sym->nodes.append(n);
+    }
+    selected = n.id;
+    wsChanged();
+    refreshAll();
+    setStatus("fill layer " + c.name() + " (manifest only, no tiles)");
+}
+void MainWin::dropColorOnLayers(const QColor &c, int row) {
+    if (row < 0 || row >= rows.size()) { addFillLayer(c); return; }
+    Row target = rows[row];
+    Node *n = findNode(*viewSym(), target.id);
+    if (!n) { addFillLayer(c); return; }
+    if (n->type == "group") { addFillLayer(c, target.id); return; }
+    if (n->type == "fill" || n->type == "shape" || n->type == "text") {
+        snapshot();
+        n = findNode(*viewSym(), target.id);
+        if (n->type == "text") n->textColor = c.name(QColor::HexArgb);
+        else n->fill = c.name(QColor::HexArgb);
+        selected = target.id;
+        wsChanged();
+        refreshAll();
+        setStatus("recoloured " + n->name);
+        return;
+    }
+    addFillLayer(c, {}, target.id);
+}
+void MainWin::addPrimitive(const QString &kind) {
+    snapshot();
+    Node n = makePrimitiveNode(kind);
+    n.x = viewW() / 2 - n.modelW / 2;
+    n.y = viewH() / 2 - n.modelH / 2;
+    if (Node *sel = selectedNode(); sel && sel->type == "group")
+        sel->children.append(n);
+    else
+        viewSym()->nodes.append(n);
+    selected = n.id;
+    wsChanged();
+    refreshAll();
+    setStatus(kind + " (Ctrl+drag to orbit)");
+}
 void MainWin::refreshLibrary() {
     if (!libraryList) return;
     QString keep = librarySymbolId();
@@ -1713,7 +2016,8 @@ bool MainWin::hasVectorish() {
             [&](const QVector<Node> &ns) {
                 for (auto &n : ns) {
                     if (n.type == "text" || n.type == "shape" ||
-                        n.type == "model" || n.hasPersp)
+                        n.type == "model" || n.type == "primitive" ||
+                        n.type == "fill" || n.hasPersp || n.inheritAlpha)
                         return true;
                     if (walk(n.children)) return true;
                 }
@@ -2061,6 +2365,278 @@ void MainWin::refreshNodeProps() {
         });
         btnRow->addWidget(framesBtn);
         nodeLayout->addLayout(btnRow);
+    }
+    if (n->type == "primitive") {
+        auto *row = new QHBoxLayout();
+        auto *kind = new QComboBox(nodeBox);
+        kind->addItems({"box", "sphere", "cylinder", "cone"});
+        kind->setCurrentText(n->primKind);
+        connect(kind, &QComboBox::currentTextChanged, this, [this, node](const QString &t) {
+            if (Node *nd = node()) { snapshot(); nd = node(); nd->primKind = t; refreshAll(); }
+        });
+        row->addWidget(kind);
+        row->addWidget(colorBtn("Colour", n->primColor, [](Node *nd, const QString &c) {
+            nd->primColor = c; nd->faceColors.clear();
+        }));
+        auto *framesBtn = new QPushButton("Turntable…", nodeBox);
+        framesBtn->setToolTip("Export 8-frame yaw sweep strip + manifest");
+        connect(framesBtn, &QPushButton::clicked, this, [this]() {
+            Node *sel = selectedNode();
+            if (!sel) return;
+            QString path = QFileDialog::getSaveFileName(
+                this, "Turntable strip", sel->name + "-turntable.png", "PNG (*.png)");
+            if (path.isEmpty()) return;
+            QString e;
+            if (!exportModelFrames(doc(), *sel, 8, path, &e))
+                QMessageBox::warning(this, "photon-paint", e);
+            else setStatus("turntable: " + path);
+        });
+        row->addWidget(framesBtn);
+        nodeLayout->addLayout(row);
+        auto dimSpin = [&](const QString &label, double val,
+                           std::function<void(Node *, double)> apply) {
+            auto *spin = new QDoubleSpinBox(nodeBox);
+            spin->setRange(0.05, 100);
+            spin->setDecimals(2);
+            spin->setSingleStep(0.1);
+            spin->setValue(val);
+            spin->setToolTip(label + " (world units; Shift+drag canvas scales node)");
+            spin->setKeyboardTracking(false);
+            connect(spin, &QDoubleSpinBox::valueChanged, this,
+                    [this, node, apply](double v) {
+                        Node *nd = node();
+                        if (!nd) return;
+                        snapshot(); nd = node(); apply(nd, v);
+                        touch(); canvas->refreshItems();
+                    });
+            return spin;
+        };
+        auto *dimRow = new QHBoxLayout();
+        dimRow->addWidget(new QLabel("W/H/D", nodeBox));
+        dimRow->addWidget(dimSpin("Width", n->primW,
+                                  [](Node *nd, double v) { nd->primW = v; }));
+        dimRow->addWidget(dimSpin("Height", n->primH,
+                                  [](Node *nd, double v) { nd->primH = v; }));
+        dimRow->addWidget(dimSpin("Depth", n->primD,
+                                  [](Node *nd, double v) { nd->primD = v; }));
+        nodeLayout->addLayout(dimRow);
+        if (n->primKind == "box") {
+            auto *faceRow = new QHBoxLayout();
+            QStringList labels = {"R", "L", "Top", "Bot", "Front", "Back"};
+            for (int i = 0; i < 6; i++) {
+                QString cur = i < n->faceColors.size() && !n->faceColors[i].isEmpty()
+                                  ? n->faceColors[i] : n->primColor;
+                faceRow->addWidget(colorBtn(labels[i], cur,
+                    [i](Node *nd, const QString &c) {
+                        while (nd->faceColors.size() < 6)
+                            nd->faceColors.append(nd->primColor);
+                        nd->faceColors[i] = c;
+                    }));
+            }
+            nodeLayout->addLayout(faceRow);
+        }
+        auto checkRow = [&](const QString &label, bool val, const QString &tip,
+                            std::function<void(Node *, bool)> apply) {
+            auto *cb = new QCheckBox(label, nodeBox);
+            cb->setChecked(val);
+            cb->setToolTip(tip);
+            connect(cb, &QCheckBox::toggled, this, [this, node, apply](bool on) {
+                Node *nd = node();
+                if (!nd) return;
+                snapshot(); nd = node(); apply(nd, on);
+                touch(); canvas->refreshItems();
+            });
+            return cb;
+        };
+        auto *chkRow = new QHBoxLayout();
+        chkRow->addWidget(checkRow("Flipped", n->primFlipped,
+            "Render inside faces (room interior / dome)",
+            [](Node *nd, bool on) { nd->primFlipped = on; }));
+        if (n->primKind == "box")
+            chkRow->addWidget(checkRow("Hide front", n->primHideFront,
+                "Skip front face (dollhouse room view)",
+                [](Node *nd, bool on) { nd->primHideFront = on; }));
+        chkRow->addWidget(checkRow("Edges", n->primEdges, "Edge overlay lines",
+            [](Node *nd, bool on) { nd->primEdges = on; }));
+        if (n->primKind != "box")
+            chkRow->addWidget(checkRow("Smooth", n->primSmooth, "Smooth shading",
+                [](Node *nd, bool on) { nd->primSmooth = on; }));
+        nodeLayout->addLayout(chkRow);
+        if (n->primKind != "box") {
+            auto *segRow = new QHBoxLayout();
+            segRow->addWidget(new QLabel("Seg/Rings", nodeBox));
+            auto segSpin = [&](int val, std::function<void(Node *, int)> apply) {
+                auto *spin = new QSpinBox(nodeBox);
+                spin->setRange(3, 256); spin->setValue(val);
+                spin->setKeyboardTracking(false);
+                connect(spin, &QSpinBox::valueChanged, this,
+                        [this, node, apply](int v) {
+                            Node *nd = node();
+                            if (!nd) return;
+                            snapshot(); nd = node(); apply(nd, v);
+                            touch(); canvas->refreshItems();
+                        });
+                return spin;
+            };
+            segRow->addWidget(segSpin(n->primSegments,
+                                      [](Node *nd, int v) { nd->primSegments = v; }));
+            segRow->addWidget(segSpin(n->primRings,
+                                      [](Node *nd, int v) { nd->primRings = v; }));
+            nodeLayout->addLayout(segRow);
+        }
+        auto spinRow = [&](const QString &label, double val, int lo, int hi,
+                           const QString &tip,
+                           std::function<void(Node *, double)> apply) {
+            auto *r = new QHBoxLayout();
+            r->addWidget(new QLabel(label, nodeBox));
+            auto *spin = new QSpinBox(nodeBox);
+            spin->setRange(lo, hi); spin->setValue(int(val));
+            spin->setToolTip(tip); spin->setKeyboardTracking(false);
+            connect(spin, &QSpinBox::valueChanged, this,
+                    [this, node, apply](int v) {
+                        Node *nd = node();
+                        if (!nd) return;
+                        snapshot(); nd = node(); apply(nd, v);
+                        touch(); canvas->refreshItems();
+                    });
+            r->addWidget(spin, 1);
+            nodeLayout->addLayout(r);
+        };
+        spinRow("Yaw", n->camYaw, -360, 360, "Camera yaw (Ctrl+drag canvas to orbit)",
+                [](Node *nd, double v) { nd->camYaw = v; });
+        spinRow("Pitch", n->camPitch, -89, 89, "Camera pitch",
+                [](Node *nd, double v) { nd->camPitch = v; });
+        spinRow("FOV", n->camFov, 5, 120, "Camera field of view",
+                [](Node *nd, double v) { nd->camFov = v; });
+        spinRow("Light", n->lightYaw, -360, 360, "Light yaw",
+                [](Node *nd, double v) { nd->lightYaw = v; });
+    }
+    if (n->type == "fill") {
+        auto *row = new QHBoxLayout();
+        row->addWidget(colorBtn("Colour", n->fill,
+                                [](Node *nd, const QString &c) { nd->fill = c; }));
+        row->addWidget(colorBtn("Fill2", n->fill2.isEmpty() ? "#ffffff" : n->fill2,
+                                [](Node *nd, const QString &c) { nd->fill2 = c; }));
+        auto *noGrad = new QPushButton("No grad", nodeBox);
+        connect(noGrad, &QPushButton::clicked, this, [this, node]() {
+            if (Node *nd = node(); nd && !nd->fill2.isEmpty()) {
+                snapshot(); nd = node(); nd->fill2.clear(); refreshAll();
+            }
+        });
+        row->addWidget(noGrad);
+        nodeLayout->addLayout(row);
+        auto *sizeRow = new QHBoxLayout();
+        sizeRow->addWidget(new QLabel("Size", nodeBox));
+        auto sizeSpin = [&](double val, std::function<void(Node *, double)> apply) {
+            auto *spin = new QSpinBox(nodeBox);
+            spin->setRange(1, 16384); spin->setValue(int(val));
+            spin->setKeyboardTracking(false);
+            connect(spin, &QSpinBox::valueChanged, this,
+                    [this, node, apply](int v) {
+                        Node *nd = node();
+                        if (!nd) return;
+                        snapshot(); nd = node(); apply(nd, v);
+                        touch(); canvas->refreshItems();
+                    });
+            return spin;
+        };
+        sizeRow->addWidget(sizeSpin(n->shapeW,
+                                    [](Node *nd, double v) { nd->shapeW = v; }));
+        sizeRow->addWidget(sizeSpin(n->shapeH,
+                                    [](Node *nd, double v) { nd->shapeH = v; }));
+        nodeLayout->addLayout(sizeRow);
+    }
+    // alpha: inherit (clipping) + lock + paintable mask, any visual node
+    {
+        auto *row = new QHBoxLayout();
+        auto *inherit = new QCheckBox("Inherit α", nodeBox);
+        inherit->setChecked(n->inheritAlpha);
+        inherit->setToolTip("Clip to alpha of everything below in this group/symbol (Krita inherit alpha)");
+        connect(inherit, &QCheckBox::toggled, this, [this, node](bool on) {
+            Node *nd = node();
+            if (!nd) return;
+            snapshot(); nd = node(); nd->inheritAlpha = on;
+            touch(); refreshLayers(); canvas->refreshItems();
+        });
+        row->addWidget(inherit);
+        auto *lock = new QCheckBox("Lock α", nodeBox);
+        lock->setChecked(n->alphaLock);
+        lock->setToolTip("Preserve transparency: brush/fill only touch existing alpha");
+        lock->setEnabled(n->type == "raster");
+        connect(lock, &QCheckBox::toggled, this, [this, node](bool on) {
+            Node *nd = node();
+            if (!nd) return;
+            snapshot(); nd = node(); nd->alphaLock = on;
+            touch(); refreshLayers();
+        });
+        row->addWidget(lock);
+        if (!n->maskTiles.isEmpty()) {
+            auto *thumb = new QLabel(nodeBox);
+            thumb->setPixmap(QPixmap::fromImage(maskThumbnail(doc(), *n, 28)));
+            thumb->setToolTip(n->maskEnabled ? "Layer mask (white = reveal)"
+                                             : "Layer mask (disabled)");
+            row->addWidget(thumb);
+        }
+        nodeLayout->addLayout(row);
+        auto *maskRow = new QHBoxLayout();
+        auto maskBtn = [&](const QString &label, const QString &tip, auto fn) {
+            auto *b = new QPushButton(label, nodeBox);
+            b->setToolTip(tip);
+            connect(b, &QPushButton::clicked, this, fn);
+            maskRow->addWidget(b);
+            return b;
+        };
+        if (n->maskTiles.isEmpty()) {
+            maskBtn("Add mask", "Paintable layer mask (white = reveal)", [this, node]() {
+                Node *nd = node();
+                if (!nd) return;
+                snapshot(); nd = node();
+                QString e; maskOp(doc(), *nd, "add", 255, &e);
+                paintMask = true;
+                refreshAll();
+                setStatus("mask: Brush hides, Erase reveals, Fill fills grey");
+            });
+        } else {
+            auto *paintBtn = maskBtn("Paint mask", "Brush hides, Erase reveals, Fill fills with foreground grey",
+                [this]() {
+                    paintMask = !paintMask;
+                    refreshNodeProps();
+                    setStatus(paintMask ? "mask paint on" : "mask paint off");
+                });
+            paintBtn->setCheckable(true);
+            paintBtn->setChecked(paintMask);
+            maskBtn("Invert", "Invert mask", [this, node]() {
+                Node *nd = node();
+                if (!nd) return;
+                snapshot(); nd = node();
+                QString e; maskOp(doc(), *nd, "invert", 255, &e);
+                refreshAll();
+            });
+            maskBtn(n->maskEnabled ? "Disable" : "Enable", "Toggle mask", [this, node]() {
+                Node *nd = node();
+                if (!nd) return;
+                snapshot(); nd = node();
+                QString e;
+                maskOp(doc(), *nd, nd->maskEnabled ? "disable" : "enable", 255, &e);
+                refreshAll();
+            });
+            maskBtn("Clear", "Mask all white (reveal all)", [this, node]() {
+                Node *nd = node();
+                if (!nd) return;
+                snapshot(); nd = node();
+                QString e; maskOp(doc(), *nd, "clear", 255, &e);
+                refreshAll();
+            });
+            maskBtn("Remove", "Delete mask", [this, node]() {
+                Node *nd = node();
+                if (!nd) return;
+                snapshot(); nd = node();
+                QString e; maskOp(doc(), *nd, "remove", 255, &e);
+                paintMask = false;
+                refreshAll();
+            });
+        }
+        nodeLayout->addLayout(maskRow);
     }
     // perspective (any visual node): tilt spins + drag orange corners
     {
@@ -2425,6 +3001,7 @@ void MainWin::refreshAll() {
     refreshInstanceProps();
     refreshNodeProps();
     refreshMarkers();
+    refreshPalette();
     refreshTabLabels();
     if (canvas) canvas->refreshItems();
 }
@@ -2456,11 +3033,18 @@ void MainWin::refreshLayers() {
                     kind = mi.missing ? " [model missing!]"
                            : mi.hashMismatch ? " [model changed]" : " [model]";
                 }
+                if (n.inheritAlpha) kind += " [α-inherit]";
+                if (n.alphaLock) kind += " [α-lock]";
+                if (!n.maskTiles.isEmpty())
+                    kind += n.maskEnabled ? " [mask]" : " [mask off]";
                 QString label = QString("%1%2 %3 %4%5")
                                     .arg(indent, fold, n.visible ? "◉" : "○", n.name,
                                          n.type == "raster" || n.type == "model"
-                                             ? kind : " [" + n.type + "]");
+                                             ? kind : " [" + n.type + "]" + kind);
                 auto *item = new QListWidgetItem(label, layerList);
+                if (!n.maskTiles.isEmpty())
+                    item->setIcon(QIcon(QPixmap::fromImage(
+                        maskThumbnail(doc(), n, 28))));
                 item->setData(Qt::UserRole, n.id);
                 item->setData(Qt::UserRole + 1, int(rows.size()) - 1);
                 if (n.id == selected) layerList->setCurrentItem(item);
@@ -2627,12 +3211,7 @@ int runGui(const GuiOptions &opts) {
     QObject::connect(win.colorBtn, &QPushButton::clicked, &win, [&win]() {
         QColor c = QColorDialog::getColor(win.color, &win, "Colour",
                                           QColorDialog::ShowAlphaChannel);
-        if (c.isValid()) {
-            win.color = c;
-            win.colorBtn->setStyleSheet(QString("background:%1;color:%2")
-                                            .arg(c.name(), c.lightness() < 128 ? "#fff" : "#000"));
-            win.wsChanged();
-        }
+        if (c.isValid()) win.setForeground(c);
     });
     colorRow->addWidget(win.colorBtn);
     win.brushSlider = new QSlider(Qt::Horizontal, side);
@@ -2643,6 +3222,43 @@ int runGui(const GuiOptions &opts) {
                      [&win](int v) { win.brushSize = v; win.wsChanged(); });
     colorRow->addWidget(win.brushSlider);
     sv->addLayout(colorRow);
+    auto *palRow = new QHBoxLayout();
+    palRow->addWidget(new QLabel("Palette", side));
+    auto *palAdd = new QPushButton("+", side);
+    palAdd->setToolTip("Add foreground colour to palette");
+    QObject::connect(palAdd, &QPushButton::clicked, &win, [&win]() {
+        QStringList colors = win.paletteColors();
+        QString hex = win.color.name(QColor::HexArgb);
+        if (!colors.contains(hex)) { colors.append(hex); win.savePalette(colors); }
+    });
+    palRow->addWidget(palAdd);
+    win.paletteInDoc = new QCheckBox("in doc", side);
+    win.paletteInDoc->setToolTip("Store palette in the .ppaint manifest (else QSettings)");
+    QObject::connect(win.paletteInDoc, &QCheckBox::toggled, &win,
+                     [&win](bool on) {
+                         QStringList colors = win.paletteColors();
+                         if (on) {
+                             win.snapshot();
+                             win.doc().palette = colors;
+                             win.touch();
+                         } else {
+                             QSettings().setValue("palette/colors", colors);
+                             win.snapshot();
+                             win.doc().palette.clear();
+                             win.touch();
+                         }
+                         win.refreshPalette();
+                     });
+    palRow->addWidget(win.paletteInDoc);
+    palRow->addStretch(1);
+    sv->addLayout(palRow);
+    win.paletteBox = new QWidget(side);
+    win.paletteGrid = new QGridLayout(win.paletteBox);
+    win.paletteGrid->setContentsMargins(0, 0, 0, 0);
+    win.paletteGrid->setSpacing(2);
+    win.paletteBox->setToolTip("Click: foreground. Drag to canvas/layers: solid fill layer");
+    sv->addWidget(win.paletteBox);
+    win.recents = QSettings().value("palette/recents").toStringList();
     win.variantBox = new QComboBox(side);
     win.variantBox->setToolTip("Variant preview (per tab)");
     sv->addWidget(win.variantBox);
@@ -2670,6 +3286,9 @@ int runGui(const GuiOptions &opts) {
     win.layerList->setToolTip("Ctrl+G group, drag to reorder, double-click instance opens symbol");
     win.layerList->onDrop = [&win](const QStringList &ids, int row, int where) {
         win.dropLayers(ids, row, where);
+    };
+    win.layerList->onColorDrop = [&win](const QColor &c, int row) {
+        win.dropColorOnLayers(c, row);
     };
     win.layerList->setContextMenuPolicy(Qt::CustomContextMenu);
     sv->addWidget(win.layerList, 1);
@@ -3333,6 +3952,12 @@ int runGui(const GuiOptions &opts) {
                           [&win]() { win.exportLibrarySymbol(); });
     symbolMenu->addAction("Delete Library Symbol", &win,
                           [&win]() { win.deleteLibrarySymbol(); });
+    auto *addMenu = win.menuBar()->addMenu("Add");
+    addMenu->addAction("Cube", &win, [&win]() { win.addPrimitive("box"); });
+    addMenu->addAction("Sphere", &win, [&win]() { win.addPrimitive("sphere"); });
+    addMenu->addAction("Cylinder", &win, [&win]() { win.addPrimitive("cylinder"); });
+    addMenu->addAction("Cone", &win, [&win]() { win.addPrimitive("cone"); });
+    addMenu->addAction("Solid fill", &win, [&win]() { win.addFillLayer(win.color); });
     auto *viewMenu = win.menuBar()->addMenu("View");
     viewMenu->addAction("Fit", &win, [&win]() { win.canvas->fit(); });
     viewMenu->addAction("Next Tab", QKeySequence("Ctrl+Tab"), &win, [&win]() {

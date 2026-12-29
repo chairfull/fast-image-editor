@@ -480,6 +480,8 @@ QJsonObject Node::toJson() const {
                   {"opacity", opacity}, {"blend", blend}, {"export", exportMode},
                   {"x", x}, {"y", y}, {"scale", QJsonArray{scaleX, scaleY}},
                   {"rotation", rotation}, {"flip", QJsonArray{flipX, flipY}}, {"frame", frame}};
+    if (inheritAlpha) o["inherit_alpha"] = true;
+    if (alphaLock) o["alpha_lock"] = true;
     if (!tags.isEmpty()) o["tags"] = QJsonArray::fromStringList(tags);
     if (storage != "inherit") o["storage"] = storage;
     if (!variantGroup.isEmpty()) { o["variant_group"] = variantGroup; o["variant_option"] = variantOption; }
@@ -502,10 +504,6 @@ QJsonObject Node::toJson() const {
         if (!islands.isEmpty()) {
             QJsonArray a; for (auto &i : islands) a.append(i.toJson());
             o["islands"] = a;
-        }
-        if (!maskTiles.isEmpty()) {
-            o["mask_tiles"] = tilesJson(maskTiles);
-            o["mask_enabled"] = maskEnabled; o["mask_invert"] = maskInvert;
         }
     } else if (type == "group") {
         QJsonArray a; for (auto &c : children) a.append(c.toJson());
@@ -560,6 +558,31 @@ QJsonObject Node::toJson() const {
                                   {"target", QJsonArray{camTargetX, camTargetY, camTargetZ}}};
         o["light"] = QJsonObject{{"yaw", lightYaw}, {"pitch", lightPitch},
                                  {"intensity", lightIntensity}, {"ambient", ambient}};
+    } else if (type == "primitive") {
+        o["primitive"] = primKind;
+        o["prim_size"] = QJsonArray{primW, primH, primD};
+        o["color"] = primColor;
+        if (!faceColors.isEmpty())
+            o["face_colors"] = QJsonArray::fromStringList(faceColors);
+        if (primFlipped) o["flipped"] = true;
+        if (primHideFront) o["hide_front"] = true;
+        if (primEdges) o["edges"] = true;
+        if (!primSmooth) o["smooth"] = false;
+        o["segments"] = primSegments; o["rings"] = primRings;
+        o["size"] = QJsonArray{modelW, modelH};
+        o["camera"] = QJsonObject{{"yaw", camYaw}, {"pitch", camPitch},
+                                  {"distance", camDist}, {"fov", camFov},
+                                  {"target", QJsonArray{camTargetX, camTargetY, camTargetZ}}};
+        o["light"] = QJsonObject{{"yaw", lightYaw}, {"pitch", lightPitch},
+                                 {"intensity", lightIntensity}, {"ambient", ambient}};
+    } else if (type == "fill") {
+        o["color"] = fill;
+        if (!fill2.isEmpty()) o["fill2"] = fill2;
+        o["size"] = QJsonArray{shapeW, shapeH};
+    }
+    if (!maskTiles.isEmpty()) {
+        o["mask_tiles"] = tilesJson(maskTiles);
+        o["mask_enabled"] = maskEnabled; o["mask_invert"] = maskInvert;
     }
     if (hasPersp) {
         QJsonArray a; for (auto &pt : perspCorners) a.append(QJsonArray{pt.x(), pt.y()});
@@ -573,6 +596,8 @@ Node Node::fromJson(const QJsonObject &o) {
     n.id = o["id"].toString(newId()); n.name = o["name"].toString();
     n.type = o["type"].toString("raster");
     n.visible = o["visible"].toBool(true);
+    n.inheritAlpha = o["inherit_alpha"].toBool(false);
+    n.alphaLock = o["alpha_lock"].toBool(false);
     n.opacity = o["opacity"].toDouble(1);
     n.blend = o["blend"].toString("normal");
     n.exportMode = o["export"].toString("inherit");
@@ -669,7 +694,7 @@ Node Node::fromJson(const QJsonObject &o) {
         QJsonObject mo = o["model"].toObject();
         n.modelPath = mo["path"].toString();
         n.modelHash = mo["hash"].toString();
-        if (n.type == "model") {
+        if (n.type == "model" || n.type == "primitive") {
             QJsonArray sz = o["size"].toArray();
             if (sz.size() == 2) { n.modelW = sz[0].toDouble(320); n.modelH = sz[1].toDouble(240); }
             QJsonObject cam = o["camera"].toObject();
@@ -682,6 +707,28 @@ Node Node::fromJson(const QJsonObject &o) {
             n.lightIntensity = li["intensity"].toDouble(1.0);
             n.ambient = li["ambient"].toDouble(0.35);
         }
+    }
+    n.primKind = o["primitive"].toString("box");
+    {
+        QJsonArray ps = o["prim_size"].toArray();
+        if (ps.size() == 3) {
+            n.primW = ps[0].toDouble(2); n.primH = ps[1].toDouble(2);
+            n.primD = ps[2].toDouble(2);
+        }
+    }
+    if (n.type == "primitive") n.primColor = o["color"].toString("#b8b0a4");
+    for (auto v : o["face_colors"].toArray()) n.faceColors.append(v.toString());
+    n.primFlipped = o["flipped"].toBool(false);
+    n.primHideFront = o["hide_front"].toBool(false);
+    n.primEdges = o["edges"].toBool(false);
+    n.primSmooth = o["smooth"].toBool(true);
+    n.primSegments = o["segments"].toInt(32);
+    n.primRings = o["rings"].toInt(16);
+    if (n.type == "fill") {
+        n.fill = o["color"].toString("#3a7bd5");
+        n.fill2 = o["fill2"].toString();
+        QJsonArray sz = o["size"].toArray();
+        if (sz.size() == 2) { n.shapeW = sz[0].toDouble(100); n.shapeH = sz[1].toDouble(100); }
     }
     {
         QJsonObject pe = o["perspective"].toObject();
@@ -755,6 +802,7 @@ QJsonObject Document::manifest() const {
                   {"source_default", sourceDefault}};
     QJsonArray a; for (auto &s : symbols) a.append(s.toJson());
     o["symbols"] = a;
+    if (!palette.isEmpty()) o["palette"] = QJsonArray::fromStringList(palette);
     // pollable font requirements (referenced, never packed)
     QMap<QString, QJsonObject> fonts;
     QMap<QString, QSet<uint>> glyphs;
@@ -826,6 +874,8 @@ bool Document::fromManifest(const QJsonObject &o, Document &doc, QString *err) {
     doc.generation = o["generation"].toInt(0);
     doc.storageDefault = o["storage"].toString("lossless");
     doc.sourceDefault = o["source_default"].toString("embed");
+    doc.palette.clear();
+    for (auto v : o["palette"].toArray()) doc.palette.append(v.toString());
     doc.symbols.clear();
     for (auto v : o["symbols"].toArray()) doc.symbols.append(Symbol::fromJson(v.toObject()));
     if (!doc.root()) { if (err) *err = "root symbol missing"; return false; }
@@ -1103,6 +1153,8 @@ QRectF nodeLocalBounds(Document &doc, const Node &node) {
     if (node.type == "text") return textLocalBounds(doc, node);
     if (node.type == "shape") return shapeLocalBounds(node);
     if (node.type == "model") return modelLocalBounds(node);
+    if (node.type == "primitive") return primitiveLocalBounds(node);
+    if (node.type == "fill") return fillLocalBounds(node);
     if (node.type == "marker") {
         QRectF out;
         for (auto &m : node.markers) {
@@ -1849,7 +1901,7 @@ QImage composeRaster(Document &doc, const Node &node) {
     p.end();
     if (node.maskEnabled && !node.maskTiles.isEmpty()) {
         QImage mask(img.size(), QImage::Format_RGBA8888);
-        mask.fill(node.maskInvert ? Qt::white : Qt::black);
+        mask.fill(Qt::white); // outside mask tiles = reveal (Krita default)
         QPainter mp(&mask);
         drawTiles(doc, mp, node.maskTiles, off);
         mp.end();
@@ -2024,8 +2076,12 @@ bool floodFillLayer(Document &doc, Node &node, QPointF localPos, QColor color) {
         qsizetype idx = qsizetype(pt.y()) * img.width() + pt.x();
         if (seen[idx]) continue;
         seen[idx] = 1;
+        if (node.alphaLock && qAlpha(img.pixel(pt)) == 0) continue;
         if (!close(img.pixel(pt), target)) continue;
-        region.setPixel(pt, replacement);
+        region.setPixel(pt, node.alphaLock
+                                ? qRgba(color.red(), color.green(), color.blue(),
+                                        qAlpha(img.pixel(pt)))
+                                : replacement);
         any = true;
         if (pt.x() > 0) stack.append({pt.x() - 1, pt.y()});
         if (pt.x() + 1 < img.width()) stack.append({pt.x() + 1, pt.y()});
@@ -2075,6 +2131,12 @@ void paintStamp(Document &doc, Node &node, QPointF localPos, double radius, QCol
     // Source/island layers: paint lands in delta tiles, erase lands in the
     // mask — the source blob/islands stay untouched (crunch stays crunched).
     bool sourceBase = hasSourceBase(node) || !node.islands.isEmpty();
+    if (node.alphaLock && erase) return; // preserve transparency: eraser is a no-op
+    QImage lockImg; QPoint lockOff;
+    if (node.alphaLock && sourceBase) {
+        lockImg = composeRaster(doc, node); // existing alpha+colour (mask applied)
+        lockOff = rasterOffset(node);
+    }
     if (erase && sourceBase) {
         if (!node.maskEnabled) {
             node.maskEnabled = true;
@@ -2090,6 +2152,7 @@ void paintStamp(Document &doc, Node &node, QPointF localPos, double radius, QCol
         // stamp black into mask with coverage (reuse tile painting below by
         // painting opaque black into maskTiles through a shim node view)
         Node shim = node;
+        shim.alphaLock = false;
         shim.tiles = node.maskTiles;
         shim.sourceBlob.clear(); shim.linked = false; shim.islands.clear();
         // paintStamp on shim would recurse into sourceBase=false path
@@ -2125,6 +2188,30 @@ void paintStamp(Document &doc, Node &node, QPointF localPos, double radius, QCol
                     double cov = qBound(0.0, radius - d + 0.5, 1.0);
                     if (cov <= 0) continue;
                     uchar *pxp = px + x * 4;
+                    if (node.alphaLock) {
+                        // only existing alpha>0 pixels, alpha preserved exactly
+                        int gx = x + tx * TILE - lockOff.x();
+                        int gy = y + ty * TILE - lockOff.y();
+                        const uchar *lp = nullptr;
+                        double lockA;
+                        if (sourceBase) {
+                            if (gx < 0 || gy < 0 || gx >= lockImg.width() ||
+                                gy >= lockImg.height())
+                                continue;
+                            lp = lockImg.constScanLine(gy) + gx * 4;
+                            lockA = lp[3] / 255.0;
+                        } else {
+                            lockA = pxp[3] / 255.0;
+                        }
+                        if (lockA <= 0) continue;
+                        double a = cov * ca;
+                        const uchar *dst = lp ? lp : pxp;
+                        pxp[0] = uchar(color.red() * a + dst[0] * (1 - a));
+                        pxp[1] = uchar(color.green() * a + dst[1] * (1 - a));
+                        pxp[2] = uchar(color.blue() * a + dst[2] * (1 - a));
+                        pxp[3] = uchar(lockA * 255);
+                        continue;
+                    }
                     if (erase) {
                         pxp[3] = uchar(pxp[3] * (1 - cov * ca));
                     } else {
@@ -2160,6 +2247,144 @@ QRect alphaBBox(const QImage &imgIn) {
     }
     if (maxX < 0) return {};
     return {minX, minY, maxX - minX + 1, maxY - minY + 1};
+}
+
+// ---- paintable mask (any node; greyscale tiles, node-local coords) ----
+void ensureMask(Document &doc, Node &node) {
+    node.maskEnabled = true;
+    if (!node.maskTiles.isEmpty()) return;
+    QRectF b = nodeLocalBounds(doc, node);
+    QRect r = b.toAlignedRect();
+    if (r.width() < 1) r.setWidth(1);
+    if (r.height() < 1) r.setHeight(1);
+    QImage white(r.width() + qMax(0, r.x()), r.height() + qMax(0, r.y()),
+                 QImage::Format_RGBA8888);
+    white.fill(Qt::transparent);
+    QPainter p(&white);
+    p.fillRect(QRect(qMax(0, r.x()), qMax(0, r.y()), r.width(), r.height()),
+               Qt::white);
+    p.end();
+    Node tmp; tmp.type = "raster";
+    sliceIntoTiles(doc, tmp, white);
+    // drop fully-transparent tiles: missing mask tile = reveal
+    for (auto it = tmp.tiles.begin(); it != tmp.tiles.end();) {
+        QImage t = doc.tiles.get(it.value());
+        bool any = false;
+        for (int y = 0; y < t.height() && !any; y++) {
+            const uchar *px = t.constScanLine(y);
+            for (int x = 0; x < t.width(); x++)
+                if (px[x * 4 + 3]) { any = true; break; }
+        }
+        it = any ? std::next(it) : tmp.tiles.erase(it);
+    }
+    node.maskTiles = tmp.tiles;
+    node.maskInvert = false;
+}
+void paintMaskStamp(Document &doc, Node &node, QPointF localPos, double radius,
+                    int value) {
+    ensureMask(doc, node);
+    int r = qMax(1, int(radius));
+    int x0 = int(localPos.x()) - r, y0 = int(localPos.y()) - r;
+    int x1 = int(localPos.x()) + r, y1 = int(localPos.y()) + r;
+    for (int ty = qFloor(double(y0) / TILE); ty <= qFloor(double(y1) / TILE); ty++)
+        for (int tx = qFloor(double(x0) / TILE); tx <= qFloor(double(x1) / TILE); tx++) {
+            QString key = QString("%1,%2").arg(tx).arg(ty);
+            QImage tile = node.maskTiles.contains(key)
+                              ? doc.tiles.get(node.maskTiles[key]) : QImage();
+            if (tile.isNull()) {
+                tile = QImage(TILE, TILE, QImage::Format_RGBA8888);
+                tile.fill(Qt::white);
+            } else {
+                tile = tile.convertToFormat(QImage::Format_RGBA8888);
+                tile.detach();
+            }
+            for (int y = qMax(0, y0 - ty * TILE); y <= qMin(TILE - 1, y1 - ty * TILE); y++) {
+                uchar *px = tile.scanLine(y);
+                double dy = (y + ty * TILE) - localPos.y();
+                for (int x = qMax(0, x0 - tx * TILE); x <= qMin(TILE - 1, x1 - tx * TILE); x++) {
+                    double dx = (x + tx * TILE) - localPos.x();
+                    double cov = qBound(0.0, radius - std::sqrt(dx * dx + dy * dy) + 0.5, 1.0);
+                    if (cov <= 0) continue;
+                    uchar *p = px + x * 4;
+                    int grey = p[3] ? p[0] : 255; // transparent tile px = reveal
+                    int v = int(grey * (1 - cov) + value * cov + 0.5);
+                    p[0] = p[1] = p[2] = uchar(qBound(0, v, 255));
+                    p[3] = 255;
+                }
+            }
+            node.maskTiles[key] = doc.tiles.putTemp(tile);
+        }
+}
+bool maskOp(Document &doc, Node &node, const QString &op, int value, QString *err) {
+    if (op == "add") { ensureMask(doc, node); return true; }
+    if (op == "remove") {
+        node.maskTiles.clear(); node.maskEnabled = false; node.maskInvert = false;
+        return true;
+    }
+    if (op == "enable") { ensureMask(doc, node); node.maskEnabled = true; return true; }
+    if (op == "disable") { node.maskEnabled = false; return true; }
+    if (op == "invert") { ensureMask(doc, node); node.maskInvert = !node.maskInvert; return true; }
+    if (op == "fill" || op == "clear") {
+        int v = op == "clear" ? 255 : qBound(0, value, 255);
+        node.maskTiles.clear();
+        node.maskInvert = false;
+        ensureMask(doc, node);
+        if (v != 255) {
+            QRectF b = nodeLocalBounds(doc, node);
+            paintMaskStamp(doc, node, b.center(),
+                           qMax(b.width(), b.height()), v);
+            // stamp is circular; force exact fill over bounds tiles
+            for (auto it = node.maskTiles.begin(); it != node.maskTiles.end(); ++it) {
+                QImage t(TILE, TILE, QImage::Format_RGBA8888);
+                t.fill(QColor(v, v, v, 255));
+                it.value() = doc.tiles.putTemp(t);
+            }
+        }
+        return true;
+    }
+    if (err) *err = "bad mask op " + op + " (add|remove|invert|fill|clear|enable|disable)";
+    return false;
+}
+QImage maskThumbnail(Document &doc, const Node &node, int size) {
+    QImage img(size, size, QImage::Format_RGBA8888);
+    img.fill(Qt::white);
+    if (node.maskTiles.isEmpty()) return img;
+    QRectF b = nodeLocalBounds(doc, node);
+    QRect r = b.toAlignedRect();
+    if (r.width() < 1 || r.height() < 1) return img;
+    QImage mask(r.size(), QImage::Format_RGBA8888);
+    mask.fill(Qt::white);
+    QPainter p(&mask);
+    drawTiles(doc, p, node.maskTiles, r.topLeft());
+    p.end();
+    if (node.maskInvert) mask.invertPixels(QImage::InvertRgb);
+    return mask.scaled(size, size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+        .convertToFormat(QImage::Format_RGBA8888);
+}
+// multiply img alpha by node mask; img covers localRect in node-local coords
+static QImage applyNodeMask(Document &doc, const Node &node, QImage img,
+                            const QRectF &localRect) {
+    if (!node.maskEnabled || node.maskTiles.isEmpty() || img.isNull()) return img;
+    img = img.convertToFormat(QImage::Format_RGBA8888);
+    QRect r = localRect.toAlignedRect();
+    QImage mask(qMax(1, r.width()), qMax(1, r.height()), QImage::Format_RGBA8888);
+    mask.fill(Qt::white);
+    QPainter p(&mask);
+    drawTiles(doc, p, node.maskTiles, r.topLeft());
+    p.end();
+    double sx = double(mask.width()) / img.width();
+    double sy = double(mask.height()) / img.height();
+    for (int y = 0; y < img.height(); y++) {
+        uchar *px = img.scanLine(y);
+        const uchar *mx = mask.constScanLine(qMin(mask.height() - 1, int(y * sy)));
+        for (int x = 0; x < img.width(); x++) {
+            int m = mx[qMin(mask.width() - 1, int(x * sx)) * 4 + 3]
+                        ? mx[qMin(mask.width() - 1, int(x * sx)) * 4] : 255;
+            if (node.maskInvert) m = 255 - m;
+            px[x * 4 + 3] = uchar(px[x * 4 + 3] * m / 255);
+        }
+    }
+    return img;
 }
 
 // ---- text / fonts / shapes / perspective ----
@@ -2486,6 +2711,37 @@ QImage renderShapeImage(Document &doc, const Node &node, double scale, QPointF *
     p.end();
     return img;
 }
+// solid fill: one colour (+optional 2-stop gradient), manifest only
+Node makeFillNode(const QString &color, double w, double h, const QString &name) {
+    Node n;
+    n.id = newId();
+    n.type = "fill";
+    n.name = name.isEmpty() ? "fill " + color : name;
+    n.fill = color;
+    n.shapeW = qMax(1.0, w);
+    n.shapeH = qMax(1.0, h);
+    return n;
+}
+QRectF fillLocalBounds(const Node &node) {
+    return QRectF(0, 0, qMax(1.0, node.shapeW), qMax(1.0, node.shapeH));
+}
+QImage renderFillImage(const Node &node, double scale, QPointF *offsetOut) {
+    if (offsetOut) *offsetOut = {0, 0};
+    int w = qMax(1, int(std::ceil(node.shapeW * scale)));
+    int h = qMax(1, int(std::ceil(node.shapeH * scale)));
+    QImage img(w, h, QImage::Format_RGBA8888);
+    if (node.fill2.isEmpty()) {
+        img.fill(QColor(node.fill));
+    } else {
+        QPainter p(&img);
+        QLinearGradient g(0, 0, w, h);
+        g.setColorAt(0, QColor(node.fill));
+        g.setColorAt(1, QColor(node.fill2));
+        p.fillRect(img.rect(), g);
+        p.end();
+    }
+    return img;
+}
 QVector<QPointF> perspCornersFor(const QRectF &bounds, double tiltX, double tiltY,
                                  double dist) {
     // Rotate bounds corners around centre axes, project with distance.
@@ -2642,11 +2898,77 @@ static QImage composeRasterScaled(Document &doc, const Node &node, double scale,
     return img;
 }
 
+QImage applyClipAlpha(QImage layer, const DrawItem &item) {
+    if (item.clip.isNull() || layer.isNull()) return layer;
+    layer = layer.convertToFormat(QImage::Format_RGBA8888);
+    bool ok = false;
+    QTransform toClip = item.xf * item.clipXf.inverted(&ok); // left applied first
+    if (!ok) return layer;
+    const QImage &clip = item.clip;
+    for (int y = 0; y < layer.height(); y++) {
+        uchar *px = layer.scanLine(y);
+        for (int x = 0; x < layer.width(); x++) {
+            if (!px[x * 4 + 3]) continue;
+            QPointF cp = toClip.map(QPointF(x + 0.5, y + 0.5));
+            double fx = cp.x() - 0.5, fy = cp.y() - 0.5;
+            int x0 = int(std::floor(fx)), y0 = int(std::floor(fy));
+            double tx = fx - x0, ty = fy - y0;
+            auto sample = [&](int sx, int sy) {
+                if (sx < 0 || sy < 0 || sx >= clip.width() || sy >= clip.height())
+                    return 0.0;
+                return clip.constScanLine(sy)[sx * 4 + 3] / 255.0;
+            };
+            double a = sample(x0, y0) * (1 - tx) * (1 - ty) +
+                       sample(x0 + 1, y0) * tx * (1 - ty) +
+                       sample(x0, y0 + 1) * (1 - tx) * ty +
+                       sample(x0 + 1, y0 + 1) * tx * ty;
+            px[x * 4 + 3] = uchar(px[x * 4 + 3] * a);
+        }
+    }
+    return layer;
+}
+// inherit alpha: alpha of items[begin,end) rendered in symbol-local space
+static void attachInheritClip(const Symbol &sym, const QTransform &base, double rs,
+                              QVector<DrawItem> &items, int begin, int end,
+                              int firstNew) {
+    if (firstNew >= items.size()) return;
+    double clipScale = qMin(rs, 4096.0 / qMax(1, qMax(sym.w, sym.h)));
+    int w = qMax(1, int(std::ceil(sym.w * clipScale)));
+    int h = qMax(1, int(std::ceil(sym.h * clipScale)));
+    QImage clip(w, h, QImage::Format_RGBA8888);
+    clip.fill(Qt::transparent);
+    bool ok = false;
+    QTransform invBase = base.inverted(&ok);
+    if (ok && end > begin) {
+        QPainter p(&clip);
+        p.setRenderHint(QPainter::SmoothPixmapTransform);
+        for (int i = begin; i < end; i++) {
+            const DrawItem &below = items[i];
+            if (below.dataOnly) continue; // semantic areas don't clip
+            QImage layer = applyClipAlpha(applyFiltersCpu(below.img, below.filters),
+                                          below);
+            p.save();
+            p.setOpacity(below.opacity);
+            p.setTransform(below.xf * invBase *
+                           QTransform::fromScale(clipScale, clipScale));
+            p.drawImage(0, 0, layer);
+            p.restore();
+        }
+        p.end();
+    }
+    QTransform clipXf = QTransform::fromScale(1.0 / clipScale, 1.0 / clipScale) * base;
+    for (int i = firstNew; i < items.size(); i++) {
+        items[i].clip = clip;
+        items[i].clipXf = clipXf;
+    }
+}
+
 void collectItems(Document &doc, const Symbol &sym, const QTransform &base, double opacity,
                   const QMap<QString, QString> &choices, int frame, int depth,
                   QVector<DrawItem> &items, QVector<PlacedMarker> *markers, double imgScale) {
     if (depth > MAX_DEPTH) return;
     double rs = imgScale > 0 ? imgScale : 1.0; // rasterize scale for text/shape/persp
+    int scopeStart = items.size(); // inherit alpha clips to below in this list only
     for (auto &node : sym.nodes) {
         if (!node.visible || node.exportMode == "omit") continue;
         if (node.frame >= 0 && frame >= 0 && node.frame != frame) continue;
@@ -2657,6 +2979,8 @@ void collectItems(Document &doc, const Symbol &sym, const QTransform &base, doub
         QTransform xf = node.transform() * base; // Qt: left applied first
         double op = opacity * node.opacity;
         bool dataOnly = node.exportMode == "data";
+        bool hasMask = node.maskEnabled && !node.maskTiles.isEmpty();
+        int firstNew = items.size();
         if (node.hasPersp && node.perspCorners.size() == 4 &&
             node.type != "marker" && node.type != "stamp") {
             // render node flat in local bounds, warp quad (projective xf;
@@ -2664,6 +2988,7 @@ void collectItems(Document &doc, const Symbol &sym, const QTransform &base, doub
             QRectF bounds = nodeLocalBounds(doc, node);
             Node copy = node;
             clearPerspective(copy);
+            copy.inheritAlpha = false; // clip attaches to the warped item below
             copy.filters.clear(); copy.opacity = 1; copy.blend = "normal";
             copy.exportMode = "inherit"; copy.visible = true;
             copy.variantGroup.clear(); copy.variantOption.clear(); copy.frame = -1;
@@ -2691,12 +3016,20 @@ void collectItems(Document &doc, const Symbol &sym, const QTransform &base, doub
                 collectItems(doc, mtmp, xf, op, choices, frame, depth + 1, sink, markers, imgScale);
             }
         } else if (node.type == "text" || node.type == "shape" ||
-                   node.type == "model") {
+                   node.type == "model" || node.type == "primitive" ||
+                   node.type == "fill") {
             DrawItem it;
             QPointF off;
             it.img = node.type == "text" ? renderTextImage(doc, node, rs, &off)
                      : node.type == "model" ? renderModelImage(doc, node, rs, &off)
+                     : node.type == "primitive"
+                         ? renderPrimitiveImage(doc, node, rs, &off)
+                     : node.type == "fill" ? renderFillImage(node, rs, &off)
                                             : renderShapeImage(doc, node, rs, &off);
+            if (hasMask)
+                it.img = applyNodeMask(doc, node, it.img,
+                                       QRectF(off, QSizeF(it.img.width() / rs,
+                                                          it.img.height() / rs)));
             it.xf = QTransform::fromScale(1.0 / rs, 1.0 / rs) *
                     QTransform::fromTranslate(off.x(), off.y()) * xf;
             it.filters = node.filters;
@@ -2720,11 +3053,14 @@ void collectItems(Document &doc, const Symbol &sym, const QTransform &base, doub
             it.dataOnly = dataOnly;
             items.append(it);
         } else if (node.type == "group") {
-            if (!node.filters.isEmpty() || node.blend != "normal" || dataOnly) {
+            if (!node.filters.isEmpty() || node.blend != "normal" || dataOnly ||
+                node.inheritAlpha || hasMask) {
                 Symbol tmp; tmp.w = sym.w; tmp.h = sym.h; tmp.nodes = node.children;
                 tmp.variantGroups = sym.variantGroups;
                 DrawItem it;
-                it.img = renderSymbolCpu(doc, tmp, 1.0, choices, frame);
+                it.img = applyNodeMask(doc, node,
+                                       renderSymbolCpu(doc, tmp, 1.0, choices, frame),
+                                       QRectF(0, 0, sym.w, sym.h));
                 it.xf = xf; it.filters = node.filters; it.blend = node.blend;
                 it.opacity = op; it.name = node.name; it.dataOnly = dataOnly;
                 items.append(it);
@@ -2737,15 +3073,38 @@ void collectItems(Document &doc, const Symbol &sym, const QTransform &base, doub
             const Symbol *target = doc.symbol(node.symbolId);
             if (!target) continue;
             int f = node.clipName.isEmpty() ? frame : clipFrameAbs(*target, node);
-            if (!node.filters.isEmpty() || node.blend != "normal" || dataOnly) {
+            if (!node.filters.isEmpty() || node.blend != "normal" || dataOnly ||
+                node.inheritAlpha || hasMask) {
                 DrawItem it;
-                it.img = renderSymbolCpu(doc, *target, 1.0, node.variantChoices, f);
+                it.img = applyNodeMask(doc, node,
+                                       renderSymbolCpu(doc, *target, 1.0,
+                                                       node.variantChoices, f),
+                                       QRectF(0, 0, target->w, target->h));
                 it.xf = xf; it.filters = node.filters; it.blend = node.blend;
                 it.opacity = op; it.name = node.name; it.dataOnly = dataOnly;
                 items.append(it);
             } else {
                 collectItems(doc, *target, xf, op, node.variantChoices, f, depth + 1, items, markers, imgScale);
             }
+        } else if (node.type == "stamp" &&
+                   (node.inheritAlpha || hasMask || !node.filters.isEmpty() ||
+                    node.blend != "normal" || dataOnly)) {
+            Node copy = node;
+            copy.inheritAlpha = false; copy.maskEnabled = false;
+            copy.filters.clear(); copy.opacity = 1; copy.blend = "normal";
+            copy.exportMode = "inherit"; copy.x = copy.y = 0;
+            copy.scaleX = copy.scaleY = 1; copy.rotation = 0;
+            copy.flipX = copy.flipY = false; copy.frame = -1;
+            copy.variantGroup.clear(); copy.variantOption.clear();
+            Symbol tmp; tmp.w = sym.w; tmp.h = sym.h; tmp.nodes = {copy};
+            tmp.variantGroups = sym.variantGroups;
+            DrawItem it;
+            it.img = applyNodeMask(doc, node,
+                                   renderSymbolCpu(doc, tmp, 1.0, choices, frame),
+                                   QRectF(0, 0, sym.w, sym.h));
+            it.xf = xf; it.filters = node.filters; it.blend = node.blend;
+            it.opacity = op; it.name = node.name; it.dataOnly = dataOnly;
+            items.append(it);
         } else if (node.type == "stamp") {
             QHash<QString, QImage> cache;
             for (auto &pl : node.placements) {
@@ -2774,6 +3133,8 @@ void collectItems(Document &doc, const Symbol &sym, const QTransform &base, doub
         } else if (node.type == "marker" && markers) {
             for (auto &m : node.markers) markers->append({m, xf, node.name});
         }
+        if (node.inheritAlpha)
+            attachInheritClip(sym, base, rs, items, scopeStart, firstNew, firstNew);
     }
 }
 QImage renderSymbolCpu(Document &doc, const Symbol &sym, double scale,
@@ -2787,7 +3148,7 @@ QImage renderSymbolCpu(Document &doc, const Symbol &sym, double scale,
     p.setRenderHint(QPainter::SmoothPixmapTransform);
     for (auto &it : items) {
         if (it.dataOnly) continue; // semantic areas: data, not pixels
-        QImage layer = applyFiltersCpu(it.img, it.filters);
+        QImage layer = applyClipAlpha(applyFiltersCpu(it.img, it.filters), it);
         p.save();
         p.setOpacity(it.opacity);
         p.setCompositionMode(blendMode(it.blend));
@@ -3142,7 +3503,7 @@ static QByteArray makePreview(Document &doc) {
     p.setRenderHint(QPainter::SmoothPixmapTransform);
     for (auto &it : items) {
         if (it.dataOnly) continue; // semantic areas: data, not pixels
-        QImage layer = applyFiltersCpu(it.img, it.filters);
+        QImage layer = applyClipAlpha(applyFiltersCpu(it.img, it.filters), it);
         p.save();
         p.setOpacity(it.opacity);
         p.setCompositionMode(blendMode(it.blend));
@@ -4156,6 +4517,10 @@ bool exportSeparate(Document &doc, const QString &outDir, QString *err, QJsonObj
     manifest["shapes"] = data["shapes"];
     manifest["fonts"] = data["fonts"];
     manifest["models"] = data["models"];
+    manifest["primitives"] = data["primitives"];
+    manifest["fills"] = data["fills"];
+    if (!doc.palette.isEmpty())
+        manifest["palette"] = QJsonArray::fromStringList(doc.palette);
     if (data.contains("perspectives")) manifest["perspectives"] = data["perspectives"];
     QFile mf(outDir + "/manifest.json");
     if (!mf.open(QIODevice::WriteOnly)) { if (err) *err = "cannot write manifest.json"; return false; }
@@ -4231,10 +4596,10 @@ static QJsonObject rectJson(const QRectF &r) {
     return {{"x", r.x()}, {"y", r.y()}, {"w", r.width()}, {"h", r.height()}};
 }
 QJsonObject exportDataJson(Document &doc, bool outlineText) {
-    QJsonArray texts, shapes, persps, models;
+    QJsonArray texts, shapes, persps, models, prims, fills;
     const Symbol *root = doc.root();
     if (!root) return {{"texts", texts}, {"shapes", shapes}, {"fonts", QJsonArray()},
-                       {"models", models}};
+                       {"models", models}, {"primitives", prims}, {"fills", fills}};
     std::function<void(const Symbol &, const QTransform &,
                        const QMap<QString, QString> &, int, int)> walk =
         [&](const Symbol &sym, const QTransform &acc,
@@ -4391,6 +4756,62 @@ QJsonObject exportDataJson(Document &doc, bool outlineText) {
                         {"tilt_x", node.tiltX}, {"tilt_y", node.tiltY},
                         {"distance", node.perspDist}};
                 models.append(entry);
+            } else if (node.type == "primitive") {
+                QRectF lb = primitiveLocalBounds(node);
+                QVector<QPointF> corners = {lb.topLeft(), lb.topRight(),
+                                            lb.bottomRight(), lb.bottomLeft()};
+                QPolygonF poly;
+                for (auto &c : corners) poly.append(nodeXf.map(c));
+                QJsonObject entry{
+                    {"name", node.name}, {"kind", node.primKind},
+                    {"prim_size", QJsonArray{node.primW, node.primH, node.primD}},
+                    {"color", node.primColor},
+                    {"face_colors", QJsonArray::fromStringList(node.faceColors)},
+                    {"flipped", node.primFlipped},
+                    {"hide_front", node.primHideFront},
+                    {"edges", node.primEdges}, {"smooth", node.primSmooth},
+                    {"segments", node.primSegments}, {"rings", node.primRings},
+                    {"camera", QJsonObject{{"yaw", node.camYaw},
+                                           {"pitch", node.camPitch},
+                                           {"distance", node.camDist},
+                                           {"fov", node.camFov},
+                                           {"target", QJsonArray{node.camTargetX,
+                                                                 node.camTargetY,
+                                                                 node.camTargetZ}}}},
+                    {"light", QJsonObject{{"yaw", node.lightYaw},
+                                          {"pitch", node.lightPitch},
+                                          {"intensity", node.lightIntensity},
+                                          {"ambient", node.ambient}}},
+                    {"size", QJsonArray{node.modelW, node.modelH}},
+                    {"bounds", rectJson(poly.boundingRect())},
+                    {"corners", ptsJson(corners, nodeXf)},
+                    {"triangles", primitiveTriCount(node)},
+                    {"export", node.exportMode}};
+                if (node.hasPersp)
+                    entry["perspective"] = QJsonObject{
+                        {"corners", ptsJson(node.perspCorners, xf)},
+                        {"tilt_x", node.tiltX}, {"tilt_y", node.tiltY},
+                        {"distance", node.perspDist}};
+                prims.append(entry);
+            } else if (node.type == "fill") {
+                QRectF lb = fillLocalBounds(node);
+                QVector<QPointF> corners = {lb.topLeft(), lb.topRight(),
+                                            lb.bottomRight(), lb.bottomLeft()};
+                QPolygonF poly;
+                for (auto &c : corners) poly.append(nodeXf.map(c));
+                QJsonObject entry{
+                    {"name", node.name}, {"color", node.fill},
+                    {"bounds", rectJson(poly.boundingRect())},
+                    {"corners", ptsJson(corners, nodeXf)},
+                    {"size", QJsonArray{node.shapeW, node.shapeH}},
+                    {"export", node.exportMode}};
+                if (!node.fill2.isEmpty()) entry["fill2"] = node.fill2;
+                if (node.hasPersp)
+                    entry["perspective"] = QJsonObject{
+                        {"corners", ptsJson(node.perspCorners, xf)},
+                        {"tilt_x", node.tiltX}, {"tilt_y", node.tiltY},
+                        {"distance", node.perspDist}};
+                fills.append(entry);
             } else if (node.type == "group") {
                 Symbol tmp; tmp.w = sym.w; tmp.h = sym.h; tmp.nodes = node.children;
                 tmp.variantGroups = sym.variantGroups;
@@ -4406,7 +4827,8 @@ QJsonObject exportDataJson(Document &doc, bool outlineText) {
     };
     walk(*root, QTransform(), {}, -1, 0);
     QJsonObject out{{"texts", texts}, {"shapes", shapes},
-                    {"fonts", fontsJson(doc)["fonts"]}, {"models", models}};
+                    {"fonts", fontsJson(doc)["fonts"]}, {"models", models},
+                    {"primitives", prims}, {"fills", fills}};
     if (!persps.isEmpty()) out["perspectives"] = persps;
     return out;
 }

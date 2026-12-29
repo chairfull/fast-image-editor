@@ -36,6 +36,18 @@ Fast image editor for games. Kit-bashing first, agents first.
   bounds; `export-model-frames` writes a turntable strip + manifest.
   Skinning/animation/morphs/extensions reported, static pose rendered.
   Demo models: `tools/make-models.py` → `assets/models/`.
+- Primitive nodes: parametric box/sphere/cylinder/cone, manifest only.
+  Box W/H/D + per-face colours, Flipped = inside faces (room interior),
+  Hide front = dollhouse view, edge overlay; sphere flipped = dome.
+  Same camera/light/turntable as models. Add menu / `add-primitive`.
+- Alpha masking trio: Inherit α clips a node/group to the alpha below it
+  in its group/symbol (Krita semantics, GPU + export matched); Lock α
+  preserves transparency while painting; paintable layer mask on any node
+  (Brush hides, Erase reveals, invert/fill/clear, thumbnail in layer row).
+- Palette panel: click = foreground, drag swatch to canvas/layers/group =
+  solid fill layer (one colour, manifest only, no tiles; gradient
+  optional), drag onto fill/shape/text recolours. Recents + doc colours
+  shown; palette in QSettings or in the doc manifest (`in doc` toggle).
 - Perspective per node/group: tilt X/Y + distance, or drag corners.
   GPU warp on canvas, CPU warp on export; quad in export manifest.
 - Non-destructive filters, GPU in GUI, CPU for headless export.

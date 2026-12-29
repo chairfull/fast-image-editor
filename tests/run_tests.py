@@ -818,4 +818,138 @@ check("gltf unsupported reported", out["model_status"] == "ok"
       and any("KHR_draco" in u for u in out["unsupported"]))
 
 
+# slice 7: primitives + alpha masking + palette/fill
+pdoc = f"{ROOT}/prim.ppaint"
+jrun("create", pdoc, "--size", "960x600")
+out = jrun("add-fill", pdoc, "--color", "#2a3a5a", "--name", "bg")
+check("fill full canvas", out["size"] == [960, 600] and out["file_bytes"] < 4000)
+out = jrun("add-primitive", pdoc, "--kind", "box", "--name", "room",
+           "--prim-size", "6,3,5", "--flipped", "--edges",
+           "--x", "80", "--y", "60", "--w", "640", "--h", "440",
+           "--yaw", "-25", "--pitch", "12")
+check("box prim", out["triangles"] == 12 and out["flipped"] is True
+      and len(out["face_colors"]) == 6)
+out = jrun("add-primitive", pdoc, "--kind", "sphere", "--name", "ball",
+           "--color", "#c94a6f", "--x", "640", "--y", "300", "--w", "260", "--h", "260")
+check("sphere prim", out["triangles"] == 1024)
+prim_bytes = os.path.getsize(pdoc)
+check("room+sphere+fill doc tiny", prim_bytes < 20000)
+jrun("export", pdoc, f"{ROOT}/prim.png")
+im = Image.open(f"{ROOT}/prim.png").convert("RGBA")
+# flipped room: interior back wall (grey #b8b0a4 shaded) visible, front green culled
+px = im.getpixel((400, 280))
+check("flipped room interior back wall", px[0] > 120 and abs(px[0] - px[2]) < 40)
+green_px = sum(1 for p in im.getdata() if p[1] > 150 and p[0] < 170 and p[2] < 110)
+check("flipped room front face culled", green_px < 50)
+px = im.getpixel((770, 430))
+check("sphere renders", px[0] > 150 and px[2] > 60)
+# hide-front dollhouse: front green gone, interior visible, exterior top remains
+jrun("set-primitive", pdoc, "--layer", "room", "--no-flipped", "--hide-front")
+jrun("export", pdoc, f"{ROOT}/prim2.png")
+im = Image.open(f"{ROOT}/prim2.png").convert("RGBA")
+green_px = sum(1 for p in im.getdata() if p[1] > 150 and p[0] < 170 and p[2] < 110)
+check("hide-front removes front face", green_px < 50)
+check("hide-front interior visible", im.getpixel((400, 280))[3] == 255)
+# cylinder + cone + flipped sphere dome
+jrun("add-primitive", pdoc, "--kind", "cylinder", "--name", "can",
+     "--color", "#4a7bc9", "--x", "40", "--y", "420", "--w", "140", "--h", "160")
+jrun("add-primitive", pdoc, "--kind", "cone", "--name", "hat3d",
+     "--color", "#e67e22", "--x", "200", "--y", "420", "--w", "140", "--h", "160")
+jrun("set-primitive", pdoc, "--layer", "ball", "--flipped")
+jrun("export", pdoc, f"{ROOT}/prim3.png")
+im = Image.open(f"{ROOT}/prim3.png").convert("RGBA")
+check("cylinder renders", im.getpixel((110, 500))[2] > 100)
+check("cone renders", im.getpixel((270, 520))[0] > 150)
+check("flipped sphere dome renders", im.getpixel((770, 430))[0] > 100)
+r = run("add-primitive", pdoc, "--kind", "torus", expect=1)
+check("bad prim kind refused", "bad --kind" in r.stderr)
+# primitive turntable + export manifest
+out = jrun("export-model-frames", pdoc, "--layer", "room", "--frames", "8",
+           f"{ROOT}/room-turn.png")
+check("prim turntable", out["primitive"]["kind"] == "box"
+      and Image.open(f"{ROOT}/room-turn.png").size == (640 * 8, 440))
+man = jrun("export-separate", pdoc, f"{ROOT}/primsep")
+check("primitives+fills export manifest", len(man["primitives"]) == 4
+      and len(man["fills"]) == 1 and man["fills"][0]["color"] == "#2a3a5a"
+      and man["primitives"][0]["flipped"] is False)
+# primitive in symbol/instance + perspective
+jrun("create-symbol", pdoc, "--name", "props", "--size", "200x200")
+jrun("add-primitive", pdoc, "--kind", "sphere", "--name", "orb", "--into", "props",
+     "--color", "#27ae60", "--x", "20", "--y", "20", "--w", "160", "--h", "160")
+jrun("add-instance", pdoc, "--symbol", "props", "--name", "orb1", "--x", "760", "--y", "40")
+jrun("set-perspective", pdoc, "--layer", "orb1", "--tilt-y", "20")
+jrun("export", pdoc, f"{ROOT}/prim4.png")
+im = Image.open(f"{ROOT}/prim4.png").convert("RGBA")
+check("prim in instance+perspective renders", im.getpixel((840, 120))[1] > 80)
+
+# inherit alpha (clipping to below in same group/symbol)
+adoc = f"{ROOT}/alpha.ppaint"
+jrun("create", adoc, "--size", "400x200")
+jrun("add-shape", adoc, "--kind", "rect", "--name", "base", "--x", "0", "--y", "0",
+     "--w", "200", "--h", "200", "--mode", "filled", "--fill", "#ffffff")
+jrun("add-fill", adoc, "--color", "#ff0000", "--name", "clipred")
+out = jrun("set-alpha", adoc, "--layer", "clipred", "--inherit", "on")
+check("set-alpha inherit", out["inherit_alpha"] is True)
+jrun("export", adoc, f"{ROOT}/alpha.png")
+im = Image.open(f"{ROOT}/alpha.png").convert("RGBA")
+check("inherit alpha clipped to below", im.getpixel((100, 100))[0] > 200
+      and im.getpixel((300, 100))[3] == 0)
+# group boundary: inherit inside group sees only below-in-group (nothing) -> invisible
+jrun("add-fill", adoc, "--color", "#0000ff", "--name", "groupblue")
+jrun("group", adoc, "--layers", "groupblue", "--name", "g1")
+jrun("set-alpha", adoc, "--layer", "groupblue", "--inherit", "on")
+jrun("export", adoc, f"{ROOT}/alpha2.png")
+im = Image.open(f"{ROOT}/alpha2.png").convert("RGBA")
+check("inherit alpha group boundary", im.getpixel((100, 100))[2] < 80
+      and im.getpixel((100, 100))[0] > 200)
+# alpha lock: tile/source layer, paint outside alpha unchanged, inside recolours
+ldoc = f"{ROOT}/lock.ppaint"
+jrun("create", ldoc, "--size", "100x100")
+jrun("import", ldoc, green, "--name", "blob", "--at", "0,0", "--scale", "1")
+out = jrun("set-alpha", ldoc, "--layer", "blob", "--lock", "on")
+check("set-alpha lock", out["alpha_lock"] is True)
+jrun("paint", ldoc, "--layer", "blob", "--x", "5", "--y", "5",
+     "--radius", "10", "--color", "#0000ff")
+jrun("paint", ldoc, "--layer", "blob", "--x", "50", "--y", "50",
+     "--radius", "10", "--color", "#0000ff")
+jrun("paint", ldoc, "--layer", "blob", "--x", "50", "--y", "50",
+     "--radius", "10", "--erase")
+jrun("export", ldoc, f"{ROOT}/lock.png")
+im = Image.open(f"{ROOT}/lock.png").convert("RGBA")
+check("alpha lock outside unchanged", im.getpixel((5, 5))[3] == 0)
+check("alpha lock inside recoloured, alpha kept",
+      im.getpixel((50, 50))[2] > 150 and im.getpixel((50, 50))[3] == 255)
+# paintable mask on fill node
+mdoc7 = f"{ROOT}/mask7.ppaint"
+jrun("create", mdoc7, "--size", "200x200")
+jrun("add-fill", mdoc7, "--color", "#ff0000", "--name", "redfill")
+out = jrun("mask-op", mdoc7, "add", "--layer", "redfill")
+check("mask add", out["mask"] is True and out["mask_tiles"] > 0)
+jrun("paint-mask", mdoc7, "--layer", "redfill", "--x", "100", "--y", "100",
+     "--radius", "40", "--value", "0")
+jrun("export", mdoc7, f"{ROOT}/mask7.png")
+im = Image.open(f"{ROOT}/mask7.png").convert("RGBA")
+check("mask paint hides centre", im.getpixel((100, 100))[3] == 0
+      and im.getpixel((10, 10))[0] > 200)
+jrun("mask-op", mdoc7, "invert", "--layer", "redfill")
+jrun("export", mdoc7, f"{ROOT}/mask7b.png")
+im = Image.open(f"{ROOT}/mask7b.png").convert("RGBA")
+check("mask invert", im.getpixel((100, 100))[0] > 200
+      and im.getpixel((10, 10))[3] == 0)
+jrun("mask-op", mdoc7, "remove", "--layer", "redfill")
+jrun("export", mdoc7, f"{ROOT}/mask7c.png")
+im = Image.open(f"{ROOT}/mask7c.png").convert("RGBA")
+check("mask remove restores", im.getpixel((100, 100))[0] > 200
+      and im.getpixel((10, 10))[0] > 200)
+# palette in doc manifest + fill gradient
+out = jrun("palette", mdoc7, "--set", "#ff0000,#00ff00,#0000ff")
+check("palette set", out["palette"] == ["#ff0000", "#00ff00", "#0000ff"])
+out = jrun("palette", mdoc7)
+check("palette poll", len(out["palette"]) == 3)
+jrun("set-fill", mdoc7, "--layer", "redfill", "--fill2", "#0000ff")
+man = jrun("export-separate", mdoc7, f"{ROOT}/masksep")
+check("palette+fill gradient export", man["palette"][1] == "#00ff00"
+      and man["fills"][0]["fill2"] == "#0000ff")
+print(f"prim doc bytes: {prim_bytes}")
+
 print(f"{PASS} PASS")

@@ -112,3 +112,9 @@ house.glb (76 tris) + textured cube.obj referenced = **8,093 bytes**;
 first render 420x340 12.6 ms (mesh parse cached), cached render 0.03 ms,
 turntable 8 frames 214 ms (mostly PNG encode of the 3360x340 strip).
 Software rasterizer; no GPU model path yet.
+
+## Slice 7 primitives/fill (VM, llvmpipe/offscreen)
+- Doc bg fill + flipped room box + sphere: 3,841 bytes. Demo (+ clipped
+  disc group + in-doc palette): 5,519 bytes. Manifest only, no tiles.
+- bench-edit demo: brush stamp 1.67 ms, full save 29 ms, CPU render
+  81 ms (960x600, room+sphere+clipped fill).

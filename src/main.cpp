@@ -191,6 +191,8 @@ int main(int argc, char **argv) {
                            "stamp-place", "layers", "add-text", "set-text", "add-shape", "set-shape",
                            "set-perspective", "fonts", "import-svg", "export-svg",
                            "add-model", "set-model", "models", "export-model-frames",
+                           "add-primitive", "set-primitive", "add-fill", "set-fill",
+                           "set-alpha", "paint-mask", "mask-op", "palette",
                            "help", "--help"};
     bool isCli = cliCmds.contains(cmd);
     if (isCli && qEnvironmentVariableIsEmpty("DISPLAY"))
@@ -266,6 +268,16 @@ int main(int argc, char **argv) {
                "   --light-intensity --ambient] (referenced, never packed)\n"
                " set-model DOC --layer L [same opts] | models DOC | inspect DOC --models\n"
                " export-model-frames DOC --layer L --frames N out.png (turntable strip + .json)\n"
+               " add-primitive DOC --kind box|sphere|cylinder|cone [--prim-size W,H,D --color\n"
+               "   --faces r,l,top,bottom,front,back --flipped --hide-front --edges --flat\n"
+               "   --segments --rings --x --y --w --h --yaw --pitch --fov --into SYM]\n"
+               " set-primitive DOC --layer L [same opts; --no-flipped --no-hide-front --no-edges]\n"
+               " add-fill DOC --color #rrggbb [--fill2 #rrggbb --x --y --w --h --into SYM]\n"
+               " set-fill DOC --layer L [same opts] (solid fill: manifest only, no tiles)\n"
+               " set-alpha DOC --layer L [--inherit on|off] [--lock on|off]\n"
+               " paint-mask DOC --layer L --x --y [--radius R] [--value 0..255]\n"
+               " mask-op DOC add|remove|invert|fill|clear|enable|disable --layer L [--value N]\n"
+               " palette DOC [--set #a,#b,...|--clear] (doc palette in manifest)\n"
                " set-perspective DOC --layer L [--tilt-x DEG --tilt-y DEG --distance N |\n"
                "   --corners x,y;x,y;x,y;x,y | --reset]\n"
                " import-svg DOC file.svg [--into SYM] | export-svg DOC out.svg [--outline-text]\n"
@@ -337,6 +349,9 @@ int main(int argc, char **argv) {
                                            {"variant_option", n.variantOption},
                                            {"filters", int(n.filters.size())},
                                            {"tag", n.semanticTag},
+                                           {"inherit_alpha", n.inheritAlpha},
+                                           {"alpha_lock", n.alphaLock},
+                                           {"mask", n.maskEnabled},
                                            {"perspective", n.hasPersp}});
                     walk(n.children, depth + 1, n.name);
                 }
@@ -987,7 +1002,7 @@ int main(int argc, char **argv) {
     }
     if (cmd == "export-model-frames") {
         Node *n = nodeArg(doc, a);
-        if (!n || n->type != "model" || a.pos.size() < 2)
+        if (!n || (n->type != "model" && n->type != "primitive") || a.pos.size() < 2)
             return fail("export-model-frames DOC --layer L --frames N out.png");
         QJsonObject manifest;
         int frames = a.get("frames", "8").toInt();
@@ -1126,6 +1141,172 @@ int main(int argc, char **argv) {
         if (!saveOrFail(doc, path)) return 1;
         out["file_bytes"] = QFileInfo(path).size();
         printJson(out);
+        return 0;
+    }
+    if (cmd == "add-primitive" || cmd == "set-primitive") {
+        Symbol *sym = targetSymbol(doc, a);
+        if (!sym) return fail("no such symbol: " + a.get("into"));
+        Node *n = nullptr;
+        Node fresh;
+        if (cmd == "add-primitive") {
+            fresh = makePrimitiveNode(a.get("kind", "box"), a.get("name"));
+            if (!QStringList{"box", "sphere", "cylinder", "cone"}.contains(fresh.primKind) ||
+                (a.has("kind") && fresh.primKind != a.get("kind")))
+                return fail("bad --kind " + a.get("kind") + " (box|sphere|cylinder|cone)");
+            fresh.x = a.get("x", "0").toDouble();
+            fresh.y = a.get("y", "0").toDouble();
+            n = &fresh;
+        } else {
+            n = nodeArg(doc, a);
+            if (!n || n->type != "primitive") return fail("select a primitive layer");
+            if (a.has("kind")) {
+                if (!QStringList{"box", "sphere", "cylinder", "cone"}.contains(a.get("kind")))
+                    return fail("bad --kind " + a.get("kind"));
+                n->primKind = a.get("kind");
+            }
+            if (a.has("x")) n->x = a.get("x").toDouble();
+            if (a.has("y")) n->y = a.get("y").toDouble();
+            if (a.has("name")) n->name = a.get("name");
+        }
+        if (a.has("prim-size")) {
+            auto p = a.get("prim-size").split(',');
+            if (p.size() >= 1) n->primW = p[0].toDouble();
+            if (p.size() >= 2) n->primH = p[1].toDouble();
+            if (p.size() >= 3) n->primD = p[2].toDouble();
+        }
+        if (a.has("prim-w")) n->primW = a.get("prim-w").toDouble();
+        if (a.has("prim-h")) n->primH = a.get("prim-h").toDouble();
+        if (a.has("prim-d")) n->primD = a.get("prim-d").toDouble();
+        if (a.has("color")) { n->primColor = a.get("color"); n->faceColors.clear(); }
+        if (a.has("faces"))
+            n->faceColors = a.get("faces").split(',', Qt::KeepEmptyParts);
+        if (a.has("flipped")) n->primFlipped = a.get("flipped") != "0" && a.get("flipped") != "off";
+        if (a.has("no-flipped")) n->primFlipped = false;
+        if (a.has("hide-front")) n->primHideFront = a.get("hide-front") != "0" && a.get("hide-front") != "off";
+        if (a.has("no-hide-front")) n->primHideFront = false;
+        if (a.has("edges")) n->primEdges = a.get("edges") != "0" && a.get("edges") != "off";
+        if (a.has("no-edges")) n->primEdges = false;
+        if (a.has("smooth")) n->primSmooth = a.get("smooth") != "0" && a.get("smooth") != "off";
+        if (a.has("flat")) n->primSmooth = false;
+        if (a.has("segments")) n->primSegments = a.get("segments").toInt();
+        if (a.has("rings")) n->primRings = a.get("rings").toInt();
+        if (a.has("w")) n->modelW = a.get("w").toDouble();
+        if (a.has("h")) n->modelH = a.get("h").toDouble();
+        if (a.has("yaw")) n->camYaw = a.get("yaw").toDouble();
+        if (a.has("pitch")) n->camPitch = a.get("pitch").toDouble();
+        if (a.has("distance")) n->camDist = a.get("distance").toDouble();
+        if (a.has("fov")) n->camFov = a.get("fov").toDouble();
+        if (a.has("target")) {
+            auto parts = a.get("target").split(',');
+            if (parts.size() == 3) {
+                n->camTargetX = parts[0].toDouble();
+                n->camTargetY = parts[1].toDouble();
+                n->camTargetZ = parts[2].toDouble();
+            }
+        }
+        if (a.has("light-yaw")) n->lightYaw = a.get("light-yaw").toDouble();
+        if (a.has("light-pitch")) n->lightPitch = a.get("light-pitch").toDouble();
+        if (a.has("light-intensity")) n->lightIntensity = a.get("light-intensity").toDouble();
+        if (a.has("ambient")) n->ambient = a.get("ambient").toDouble();
+        if (a.has("export")) n->exportMode = a.get("export");
+        QJsonObject out{{"layer", n->name}, {"type", "primitive"},
+                        {"kind", n->primKind},
+                        {"prim_size", QJsonArray{n->primW, n->primH, n->primD}},
+                        {"color", n->primColor},
+                        {"face_colors", QJsonArray::fromStringList(n->faceColors)},
+                        {"flipped", n->primFlipped},
+                        {"hide_front", n->primHideFront},
+                        {"edges", n->primEdges}, {"smooth", n->primSmooth},
+                        {"triangles", primitiveTriCount(*n)},
+                        {"camera", QJsonObject{{"yaw", n->camYaw},
+                                               {"pitch", n->camPitch},
+                                               {"distance", n->camDist},
+                                               {"fov", n->camFov}}}};
+        if (cmd == "add-primitive") sym->nodes.append(fresh);
+        if (!saveOrFail(doc, path)) return 1;
+        out["file_bytes"] = QFileInfo(path).size();
+        printJson(out);
+        return 0;
+    }
+    if (cmd == "add-fill" || cmd == "set-fill") {
+        Symbol *sym = targetSymbol(doc, a);
+        if (!sym) return fail("no such symbol: " + a.get("into"));
+        Node *n = nullptr;
+        Node fresh;
+        if (cmd == "add-fill") {
+            fresh = makeFillNode(a.get("color", "#3a7bd5"),
+                                 a.has("w") ? a.get("w").toDouble() : sym->w,
+                                 a.has("h") ? a.get("h").toDouble() : sym->h,
+                                 a.get("name"));
+            fresh.x = a.get("x", "0").toDouble();
+            fresh.y = a.get("y", "0").toDouble();
+            n = &fresh;
+        } else {
+            n = nodeArg(doc, a);
+            if (!n || n->type != "fill") return fail("select a fill layer");
+            if (a.has("x")) n->x = a.get("x").toDouble();
+            if (a.has("y")) n->y = a.get("y").toDouble();
+            if (a.has("name")) n->name = a.get("name");
+            if (a.has("w")) n->shapeW = a.get("w").toDouble();
+            if (a.has("h")) n->shapeH = a.get("h").toDouble();
+        }
+        if (a.has("color")) n->fill = a.get("color");
+        if (a.has("fill2")) n->fill2 = a.get("fill2");
+        if (a.has("no-fill2")) n->fill2.clear();
+        if (a.has("export")) n->exportMode = a.get("export");
+        QJsonObject out{{"layer", n->name}, {"type", "fill"},
+                        {"color", n->fill}, {"fill2", n->fill2},
+                        {"size", QJsonArray{n->shapeW, n->shapeH}},
+                        {"x", n->x}, {"y", n->y}};
+        if (cmd == "add-fill") sym->nodes.append(fresh);
+        if (!saveOrFail(doc, path)) return 1;
+        out["file_bytes"] = QFileInfo(path).size();
+        printJson(out);
+        return 0;
+    }
+    if (cmd == "set-alpha") {
+        Node *n = nodeArg(doc, a);
+        if (!n) return fail("set-alpha DOC --layer L [--inherit on|off] [--lock on|off]");
+        auto onOff = [](const QString &v) { return v == "on" || v == "1" || v == "true"; };
+        if (a.has("inherit")) n->inheritAlpha = onOff(a.get("inherit"));
+        if (a.has("lock")) n->alphaLock = onOff(a.get("lock"));
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"layer", n->name}, {"inherit_alpha", n->inheritAlpha},
+                   {"alpha_lock", n->alphaLock}});
+        return 0;
+    }
+    if (cmd == "paint-mask") {
+        Node *n = nodeArg(doc, a);
+        if (!n) return fail("paint-mask DOC --layer L --x --y [--radius R] [--value 0..255]");
+        paintMaskStamp(doc, *n, {a.get("x", "0").toDouble(), a.get("y", "0").toDouble()},
+                       a.get("radius", "16").toDouble(),
+                       a.get("value", "0").toInt());
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"layer", n->name}, {"mask", n->maskEnabled},
+                   {"mask_tiles", int(n->maskTiles.size())}});
+        return 0;
+    }
+    if (cmd == "mask-op") {
+        Node *n = nodeArg(doc, a);
+        if (!n || a.pos.size() < 2)
+            return fail("mask-op DOC add|remove|invert|fill|clear|enable|disable --layer L [--value N]");
+        if (!maskOp(doc, *n, a.pos[1], a.get("value", "255").toInt(), &err))
+            return fail(err);
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"layer", n->name}, {"mask", n->maskEnabled},
+                   {"mask_invert", n->maskInvert},
+                   {"mask_tiles", int(n->maskTiles.size())}});
+        return 0;
+    }
+    if (cmd == "palette") {
+        if (a.has("set")) {
+            doc.palette = a.get("set").split(',', Qt::SkipEmptyParts);
+            if (!saveOrFail(doc, path)) return 1;
+        } else if (a.has("clear")) {
+            doc.palette.clear();
+            if (!saveOrFail(doc, path)) return 1;
+        }
+        printJson({{"palette", QJsonArray::fromStringList(doc.palette)}});
         return 0;
     }
     if (cmd == "set-perspective") {
