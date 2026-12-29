@@ -153,15 +153,15 @@ int main(int argc, char **argv) {
                            "convert-to-symbol", "duplicate-symbol", "delete-symbol",
                            "rename-symbol", "swap-symbol", "break-apart",
                            "export-symbol", "delete-marker", "set-instance",
-                           "stamp-place", "layers", "help", "--help"};
+                           "stamp-place", "layers", "add-text", "set-text", "add-shape", "set-shape",
+                           "set-perspective", "fonts", "import-svg", "export-svg",
+                           "help", "--help"};
     bool isCli = cliCmds.contains(cmd);
     if (isCli && qEnvironmentVariableIsEmpty("DISPLAY"))
         qputenv("QT_QPA_PLATFORM", "offscreen");
-    // CLI ops (except bench-edit's GL) run on QCoreApplication: no platform
-    // plugin, faster agent calls. GUI + bench-edit need QApplication.
-    QCoreApplication *appPtr = nullptr;
-    if (!isCli || cmd == "bench-edit") appPtr = new QApplication(argc, argv);
-    else appPtr = new QCoreApplication(argc, argv);
+    // QApplication (offscreen for CLI): text layout/font engine needs Gui;
+    // any save renders a preview that may contain text nodes.
+    QCoreApplication *appPtr = new QApplication(argc, argv);
     QImageReader::setAllocationLimit(0); // 8k canvases exceed Qt's 128 MiB default
     QCoreApplication::setApplicationName("photon-paint");
     QCoreApplication::setOrganizationName("photon-paint");
@@ -217,6 +217,18 @@ int main(int argc, char **argv) {
                " swap-symbol DOC --layer L --symbol S | break-apart DOC --layer L [--into SYM]\n"
                " set-instance DOC --layer L [--clip C|--no-clip] [--frame N] [--variant g=o]...\n"
                " stamp-place DOC --layer L --cell x,y [--erase] [--grid N|WxH] | delete-marker DOC --name M\n"
+               " add-text DOC --text T [--font-family F --font-style S --font-path P --font-size N\n"
+               "   --letter-spacing --line-height --align left|center|right --color --stroke-w\n"
+               "   --box-w --anchor tl|tc|tr|ml|mc|mr|bl|bc|br --fallbacks a,b --x --y --into SYM]\n"
+               " set-text DOC --layer L [same opts] | fonts DOC | inspect DOC --fonts\n"
+               " add-shape DOC --kind rect|rounded|ellipse|polygon|polyline|path [--points x,y;...\n"
+               "   --ctrls x,y;... --w --h --radius --fill --fill2 --stroke --stroke-w --cap --join\n"
+               "   --dash 6,4 --tag none|hitbox|spawn|placement|trigger|collision|custom --x --y]\n"
+               " set-shape DOC --layer L [same opts]\n"
+               " set-perspective DOC --layer L [--tilt-x DEG --tilt-y DEG --distance N |\n"
+               "   --corners x,y;x,y;x,y;x,y | --reset]\n"
+               " import-svg DOC file.svg [--into SYM] | export-svg DOC out.svg [--outline-text]\n"
+               " export-separate DOC dir [--outline-text] (outline = explicit opt-in)\n"
                " compact DOC | layers DOC | bench-edit DOC\n");
         return 0;
     }
@@ -237,7 +249,8 @@ int main(int argc, char **argv) {
     if (cmd == "inspect") {
         QJsonObject o = inspectDocument(path, &err);
         if (o.isEmpty()) return fail(err);
-        printJson(o);
+        if (a.has("fonts")) printJson({{"fonts", o["fonts"]}});
+        else printJson(o);
         return 0;
     }
     if (cmd == "extract-preview") {
@@ -280,7 +293,9 @@ int main(int argc, char **argv) {
                                            {"islands", int(n.islands.size())},
                                            {"variant_group", n.variantGroup},
                                            {"variant_option", n.variantOption},
-                                           {"filters", int(n.filters.size())}});
+                                           {"filters", int(n.filters.size())},
+                                           {"tag", n.semanticTag},
+                                           {"perspective", n.hasPersp}});
                     walk(n.children, depth + 1, n.name);
                 }
             };
@@ -329,7 +344,7 @@ int main(int argc, char **argv) {
     if (cmd == "export-separate") {
         if (a.pos.size() < 2) return fail("export-separate DOC DIR");
         QJsonObject manifest;
-        if (!exportSeparate(doc, a.pos[1], &err, &manifest)) return fail(err);
+        if (!exportSeparate(doc, a.pos[1], &err, &manifest, a.has("outline-text"))) return fail(err);
         printJson(manifest);
         return 0;
     }
@@ -626,7 +641,7 @@ int main(int argc, char **argv) {
         Symbol *sym = targetSymbol(doc, a);
         Node *n = nodeArg(doc, a);
         if (!n) return fail("no such layer");
-        if (!ungroupNode(*sym, n->id, &err)) return fail(err);
+        if (!ungroupNode(*sym, n->id, &err, &doc)) return fail(err);
         if (!saveOrFail(doc, path)) return 1;
         printJson({{"ungrouped", true}, {"layers", int(sym->nodes.size())}});
         return 0;
@@ -849,6 +864,182 @@ int main(int argc, char **argv) {
         int count = int(n->placements.size());
         if (!saveOrFail(doc, path)) return 1;
         printJson({{"layer", n->name}, {"changed", changed}, {"placements", count}});
+        return 0;
+    }
+    if (cmd == "fonts") {
+        printJson(fontsJson(doc));
+        return 0;
+    }
+    if (cmd == "add-text" || cmd == "set-text") {
+        Symbol *sym = targetSymbol(doc, a);
+        if (!sym) return fail("no such symbol: " + a.get("into"));
+        Node *n = nullptr;
+        Node fresh;
+        if (cmd == "add-text") {
+            fresh.id = newId();
+            fresh.type = "text";
+            fresh.name = a.get("name", "text");
+            fresh.text = a.get("text", "Text");
+            fresh.x = a.get("x", "0").toDouble();
+            fresh.y = a.get("y", "0").toDouble();
+            n = &fresh;
+        } else {
+            n = nodeArg(doc, a);
+            if (!n || n->type != "text") return fail("select a text layer");
+            if (a.has("text")) n->text = a.get("text");
+            if (a.has("x")) n->x = a.get("x").toDouble();
+            if (a.has("y")) n->y = a.get("y").toDouble();
+        }
+        if (a.has("font-family")) n->fontFamily = a.get("font-family");
+        if (a.has("font-style")) n->fontStyle = a.get("font-style");
+        if (a.has("font-path")) {
+            QString fp = a.get("font-path");
+            QString abs = QFileInfo(fp).isAbsolute() ? fp
+                          : QFileInfo(path).absoluteDir().filePath(fp);
+            if (QFile::exists(abs)) {
+                n->fontHash = fileSha256(abs);
+                // store relative to doc when possible (portable project folder)
+                QString rel = QFileInfo(path).absoluteDir().relativeFilePath(
+                    QFileInfo(abs).absoluteFilePath());
+                n->fontPath = rel.startsWith("../..") ? fp : rel;
+            } else {
+                n->fontPath = fp;
+                n->fontHash.clear();
+            }
+        }
+        if (a.has("no-font-path")) { n->fontPath.clear(); n->fontHash.clear(); }
+        if (a.has("fallbacks"))
+            n->fontFallbacks = a.get("fallbacks").split(',', Qt::SkipEmptyParts);
+        if (a.has("font-size")) n->fontSize = a.get("font-size").toDouble();
+        if (a.has("letter-spacing")) n->letterSpacing = a.get("letter-spacing").toDouble();
+        if (a.has("line-height")) n->lineHeight = a.get("line-height").toDouble();
+        if (a.has("box-w")) n->boxW = a.get("box-w").toDouble();
+        if (a.has("align")) n->align = a.get("align");
+        if (a.has("color")) n->textColor = a.get("color");
+        if (a.has("stroke-w")) n->textStrokeW = a.get("stroke-w").toDouble();
+        if (a.has("stroke-color")) n->strokeColor = a.get("stroke-color");
+        if (a.has("anchor")) n->anchor = a.get("anchor");
+        if (a.has("export")) n->exportMode = a.get("export");
+        if (a.has("name") && cmd == "set-text") n->name = a.get("name");
+        refreshTextLayout(doc, *n);
+        FontResolution fr = resolveFont(doc, *n);
+        QJsonObject out{{"layer", n->name}, {"type", "text"},
+                        {"font_status", fr.status}, {"font_missing", fr.missing},
+                        {"font_family_used", fr.familyUsed},
+                        {"bounds", n->textLayout["bounds"]},
+                        {"layout", n->textLayout}};
+        if (cmd == "add-text") sym->nodes.append(fresh);
+        if (!saveOrFail(doc, path)) return 1;
+        out["file_bytes"] = QFileInfo(path).size();
+        printJson(out);
+        return 0;
+    }
+    if (cmd == "add-shape" || cmd == "set-shape") {
+        Symbol *sym = targetSymbol(doc, a);
+        if (!sym) return fail("no such symbol: " + a.get("into"));
+        Node *n = nullptr;
+        Node fresh;
+        if (cmd == "add-shape") {
+            fresh.id = newId();
+            fresh.type = "shape";
+            fresh.name = a.get("name", "shape");
+            fresh.shapeKind = a.get("kind", "rect");
+            fresh.x = a.get("x", "0").toDouble();
+            fresh.y = a.get("y", "0").toDouble();
+            n = &fresh;
+        } else {
+            n = nodeArg(doc, a);
+            if (!n || n->type != "shape") return fail("select a shape layer");
+            if (a.has("kind")) n->shapeKind = a.get("kind");
+            if (a.has("x")) n->x = a.get("x").toDouble();
+            if (a.has("y")) n->y = a.get("y").toDouble();
+            if (a.has("name")) n->name = a.get("name");
+        }
+        if (!QStringList{"rect", "rounded", "ellipse", "polygon", "polyline", "path"}
+                 .contains(n->shapeKind))
+            return fail("bad --kind " + n->shapeKind);
+        if (a.has("w")) n->shapeW = a.get("w").toDouble();
+        if (a.has("h")) n->shapeH = a.get("h").toDouble();
+        if (a.has("radius")) n->cornerRadius = a.get("radius").toDouble();
+        auto parsePts = [](const QString &s) {
+            QVector<QPointF> pts;
+            for (auto &pair : s.split(';', Qt::SkipEmptyParts)) {
+                auto xy = pair.split(',');
+                if (xy.size() == 2) pts.append({xy[0].toDouble(), xy[1].toDouble()});
+            }
+            return pts;
+        };
+        if (a.has("points")) n->shapePoints = parsePts(a.get("points"));
+        if (a.has("ctrls")) n->shapeCtrls = parsePts(a.get("ctrls"));
+        if (a.has("fill")) n->fill = a.get("fill");
+        if (a.has("fill2")) n->fill2 = a.get("fill2");
+        if (a.has("no-fill2")) n->fill2.clear();
+        if (a.has("stroke")) n->shapeStroke = a.get("stroke");
+        if (a.has("stroke-w")) n->shapeStrokeW = a.get("stroke-w").toDouble();
+        if (a.has("cap")) n->strokeCap = a.get("cap");
+        if (a.has("join")) n->strokeJoin = a.get("join");
+        if (a.has("dash")) n->dash = a.get("dash");
+        if (a.has("tag")) {
+            n->semanticTag = a.get("tag");
+            if (n->semanticTag != "none" && !a.has("export") &&
+                n->exportMode == "inherit")
+                n->exportMode = "data"; // areas are data unless chosen otherwise
+        }
+        if (a.has("export")) n->exportMode = a.get("export");
+        QRectF b = shapeLocalBounds(*n);
+        QJsonObject out{{"layer", n->name}, {"type", "shape"}, {"kind", n->shapeKind},
+                        {"tag", n->semanticTag}, {"export", n->exportMode},
+                        {"bounds", QJsonObject{{"x", b.x()}, {"y", b.y()},
+                                               {"w", b.width()}, {"h", b.height()}}}};
+        if (cmd == "add-shape") sym->nodes.append(fresh);
+        if (!saveOrFail(doc, path)) return 1;
+        out["file_bytes"] = QFileInfo(path).size();
+        printJson(out);
+        return 0;
+    }
+    if (cmd == "set-perspective") {
+        Node *n = nodeArg(doc, a);
+        if (!n) return fail("no such layer");
+        if (a.has("reset")) {
+            clearPerspective(*n);
+        } else if (a.has("corners")) {
+            QVector<QPointF> corners;
+            for (auto &pair : a.get("corners").split(';', Qt::SkipEmptyParts)) {
+                auto xy = pair.split(',');
+                if (xy.size() == 2) corners.append({xy[0].toDouble(), xy[1].toDouble()});
+            }
+            if (!setPerspectiveCorners(*n, corners, &err)) return fail(err);
+            if (a.has("tilt-x")) n->tiltX = a.get("tilt-x").toDouble();
+            if (a.has("tilt-y")) n->tiltY = a.get("tilt-y").toDouble();
+            if (a.has("distance")) n->perspDist = a.get("distance").toDouble();
+        } else {
+            double tx = a.has("tilt-x") ? a.get("tilt-x").toDouble() : n->tiltX;
+            double ty = a.has("tilt-y") ? a.get("tilt-y").toDouble() : n->tiltY;
+            double dist = a.has("distance") ? a.get("distance").toDouble() : n->perspDist;
+            if (!setPerspective(doc, *n, tx, ty, dist, &err)) return fail(err);
+        }
+        QJsonArray corners;
+        for (auto &c : n->perspCorners) corners.append(QJsonArray{c.x(), c.y()});
+        QJsonObject out{{"layer", n->name}, {"perspective", n->hasPersp},
+                        {"corners", corners}, {"tilt_x", n->tiltX},
+                        {"tilt_y", n->tiltY}, {"distance", n->perspDist}};
+        if (!saveOrFail(doc, path)) return 1;
+        printJson(out);
+        return 0;
+    }
+    if (cmd == "import-svg") {
+        Symbol *sym = targetSymbol(doc, a);
+        if (!sym || a.pos.size() < 2) return fail("import-svg DOC file.svg [--into SYM]");
+        QJsonObject report;
+        if (!importSvg(doc, *sym, a.pos[1], &err, &report)) return fail(err);
+        if (!saveOrFail(doc, path)) return 1;
+        printJson(report);
+        return 0;
+    }
+    if (cmd == "export-svg") {
+        if (a.pos.size() < 2) return fail("export-svg DOC out.svg [--outline-text]");
+        if (!exportSvg(doc, a.pos[1], a.has("outline-text"), &err)) return fail(err);
+        printJson({{"exported", a.pos[1]}, {"bytes", QFileInfo(a.pos[1]).size()}});
         return 0;
     }
     if (cmd == "crop") {

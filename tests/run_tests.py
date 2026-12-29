@@ -500,4 +500,148 @@ check("stamp erase", out["changed"] is True and out["placements"] == 1)
 out = jrun("stamp-place", gdoc2, "--layer", "grid", "--cell", "3,3", "--grid", "32")
 check("stamp grid resize", out["placements"] == 2)
 
+# ---- slice 5: text + shapes + perspective ----
+tdoc = f"{ROOT}/text.ppaint"
+jrun("create", tdoc, "--size", "800x500")
+jrun("add-shape", tdoc, "--name", "board", "--kind", "rounded", "--x", "80",
+     "--y", "60", "--w", "420", "--h", "120", "--fill", "#224466")
+out = jrun("add-text", tdoc, "--name", "sign", "--text", "OPEN LATE",
+           "--x", "100", "--y", "80", "--font-size", "64", "--color", "#ffffff")
+check("text font system", out["font_status"] == "system" and not out["font_missing"])
+check("text layout glyphs", len(out["layout"]["lines"][0]["glyphs"]) == 9
+      and 79 in out["layout"]["codepoints"])
+layout1 = out["layout"]
+out = jrun("set-text", tdoc, "--layer", "sign", "--text", "OPEN LATE")
+check("text layout deterministic", out["layout"] == layout1)
+jrun("add-shape", tdoc, "--name", "hit", "--kind", "polygon",
+     "--points", "90,70;490,70;490,170;90,170", "--tag", "hitbox",
+     "--fill", "none", "--stroke", "#ffcc00")
+out = jrun("set-perspective", tdoc, "--layer", "sign", "--tilt-y", "-25")
+check("perspective corners", out["perspective"] and len(out["corners"]) == 4)
+check("text/shape doc tiny", os.path.getsize(tdoc) < 20000)
+fonts = jrun("fonts", tdoc)["fonts"]
+check("fonts poll", fonts[0]["family"] == "DejaVu Sans"
+      and fonts[0]["status"] == "system" and 79 in fonts[0]["glyphs"])
+check("inspect --fonts", jrun("inspect", tdoc, "--fonts")["fonts"][0]["missing"] is False)
+man = jrun("export-separate", tdoc, f"{ROOT}/text-sep")
+t0 = man["texts"][0]
+check("text export manifest", t0["text"] == "OPEN LATE" and t0["anchor"] == "tl"
+      and t0["line_breaks"] == ["OPEN LATE"] and t0["baseline"]["y"] > 80
+      and t0["font"]["status"] == "system")
+hit = [sh for sh in man["shapes"] if sh["name"] == "hit"][0]
+check("shape export normalized", hit["tag"] == "hitbox" and hit["export"] == "data"
+      and abs(hit["points_normalized"][1][0] - 490 / 800) < 1e-9
+      and hit["points"][2] == [490, 170])
+check("perspective export corners match text",
+      all(abs(a - b) < 1e-6 for pa, pb in
+          zip(man["perspectives"][0]["corners"], t0["corners"]) for a, b in zip(pa, pb)))
+jrun("export", tdoc, f"{ROOT}/text.png")
+px = list(Image.open(f"{ROOT}/text.png").convert("RGBA").getdata())
+check("perspective text renders", sum(1 for p in px if p[0] > 200 and p[1] > 200 and p[2] > 200) > 100)
+check("data hitbox not flattened",
+      sum(1 for p in px if p[0] > 200 and p[1] > 170 and p[2] < 80) == 0)
+# missing font -> builtin fallback, labelled; fallback chain honoured
+out = jrun("add-text", tdoc, "--name", "ghost", "--text", "boo",
+           "--font-family", "NoSuchFontXYZ", "--x", "100", "--y", "300")
+check("missing font builtin fallback", out["font_missing"] and out["font_status"] == "builtin")
+out = jrun("set-text", tdoc, "--layer", "ghost", "--fallbacks", "DejaVu Sans")
+check("font fallback chain", out["font_missing"] and out["font_status"] == "fallback")
+jrun("delete", tdoc, "--layer", "ghost")
+# linked font by relative path + hash, never packed
+os.makedirs(f"{ROOT}/fonts", exist_ok=True)
+shutil.copy("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            f"{ROOT}/fonts/DejaVuSans.ttf")
+out = jrun("add-text", tdoc, "--name", "linked", "--text", "linked",
+           "--font-path", "fonts/DejaVuSans.ttf", "--x", "100", "--y", "360")
+check("linked font resolves", out["font_status"] == "linked" and not out["font_missing"])
+lf = [f for f in jrun("fonts", tdoc)["fonts"] if f.get("path")][0]
+check("linked font poll path+hash", lf["path"] == "fonts/DejaVuSans.ttf"
+      and len(lf["hash"]) == 64 and lf["hash_mismatch"] is False)
+check("font not packed", os.path.getsize(tdoc) < 20000)
+jrun("delete", tdoc, "--layer", "linked")
+# shared font folder beats system
+import subprocess as _sp
+env = dict(os.environ, PHOTON_PAINT_FONT_DIR=f"{ROOT}/fonts")
+r = _sp.run([BIN, "fonts", tdoc], capture_output=True, text=True, env=env, timeout=60)
+check("shared font folder", json.loads(r.stdout)["fonts"][0]["status"] == "shared")
+# perspective warp pixel checks (CPU export)
+pdoc = f"{ROOT}/persp.ppaint"
+jrun("create", pdoc, "--size", "400x300")
+jrun("add-shape", pdoc, "--name", "quad", "--kind", "rect", "--x", "100",
+     "--y", "100", "--w", "200", "--h", "100", "--fill", "#ff0000",
+     "--stroke", "none", "--stroke-w", "0")
+out = jrun("set-perspective", pdoc, "--layer", "quad", "--tilt-y", "40")
+corners = out["corners"]  # local coords; node at 100,100
+cx = 100 + sum(c[0] for c in corners) / 4
+cy = 100 + sum(c[1] for c in corners) / 4
+jrun("export", pdoc, f"{ROOT}/persp.png")
+im = Image.open(f"{ROOT}/persp.png").convert("RGBA")
+check("warp centroid filled", im.getpixel((int(cx), int(cy)))[0] > 200)
+check("warp receded corner empty", im.getpixel((296, 104))[3] == 0)
+out = jrun("set-perspective", pdoc, "--layer", "quad", "--reset")
+check("perspective reset", out["perspective"] is False)
+jrun("export", pdoc, f"{ROOT}/persp-flat.png")
+check("flat corner filled again",
+      Image.open(f"{ROOT}/persp-flat.png").convert("RGBA").getpixel((296, 104))[0] > 200)
+r = run("set-perspective", pdoc, "--layer", "quad", "--corners", "0,0;10,0", expect=1)
+check("perspective needs 4 corners", "4 corners" in r.stderr)
+# SVG subset round-trip + skipped report
+svg = f"{ROOT}/in.svg"
+open(svg, "w").write(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">'
+    '<defs><linearGradient id="g"><stop offset="0" stop-color="#ff0000"/>'
+    '<stop offset="1" stop-color="#0000ff"/></linearGradient>'
+    '<filter id="f"><feGaussianBlur stdDeviation="2"/></filter></defs>'
+    '<rect x="10" y="10" width="100" height="50" fill="url(#g)"/>'
+    '<polygon points="200,10 300,10 250,90" fill="#00ff00" data-tag="spawn"/>'
+    '<path d="M10,200 L100,200 C120,220 140,220 160,200" fill="none" stroke="#000"/>'
+    '<text x="20" y="280" font-family="DejaVu Sans" font-size="32">hi</text></svg>')
+sdoc2 = f"{ROOT}/svg.ppaint"
+jrun("create", sdoc2, "--size", "400x300")
+out = jrun("import-svg", sdoc2, svg)
+check("svg import added+skipped", out["added"] == 4 and "filter" in out["skipped"])
+man = jrun("export-separate", sdoc2, f"{ROOT}/svg-sep")
+spawn = [sh for sh in man["shapes"] if sh["tag"] == "spawn"][0]
+check("svg spawn data shape", spawn["export"] == "data"
+      and spawn["points"][0] == [200, 10])
+grad = [sh for sh in man["shapes"] if sh.get("fill2")][0]
+check("svg gradient fill2", grad["fill"] == "#ff0000" and grad["fill2"] == "#0000ff")
+check("svg text imported", man["texts"][0]["text"] == "hi")
+jrun("export-svg", sdoc2, f"{ROOT}/out.svg")
+sdoc3 = f"{ROOT}/svg2.ppaint"
+jrun("create", sdoc3, "--size", "400x300")
+out = jrun("import-svg", sdoc3, f"{ROOT}/out.svg")
+check("svg round-trip", out["added"] >= 4)
+# text+shape inside symbol/instance; variant + clip frame on text
+jrun("create-symbol", tdoc, "--name", "signSym", "--size", "400x200")
+jrun("add-shape", tdoc, "--into", "signSym", "--name", "bg", "--kind", "rect",
+     "--x", "0", "--y", "0", "--w", "400", "--h", "200", "--fill", "#333333")
+jrun("add-text", tdoc, "--into", "signSym", "--name", "label", "--text", "SALE",
+     "--x", "20", "--y", "20", "--font-size", "48", "--color", "#ffffff")
+jrun("add-variant-group", tdoc, "--into", "signSym", "--group", "lang",
+     "--options", "en,fr", "--default", "en")
+jrun("set-variant", tdoc, "--into", "signSym", "--layer", "label",
+     "--group", "lang", "--option", "en")
+jrun("add-instance", tdoc, "--symbol", "signSym", "--name", "signInst",
+     "--x", "50", "--y", "260")
+jrun("export", tdoc, f"{ROOT}/text-inst.png")
+px = list(Image.open(f"{ROOT}/text-inst.png").convert("RGBA").getdata())
+check("text in instance renders",
+      sum(1 for p in px if p[0] > 200 and p[1] > 200 and p[2] > 200) > 100)
+# convert perspective text to symbol: near-identical render
+jrun("export", tdoc, f"{ROOT}/conv-before.png")
+jrun("convert-to-symbol", tdoc, "--layers", "sign", "--name", "signConverted")
+jrun("export", tdoc, f"{ROOT}/conv-after.png")
+a = Image.open(f"{ROOT}/conv-before.png").convert("RGBA")
+b = Image.open(f"{ROOT}/conv-after.png").convert("RGBA")
+diff = sum(1 for pa, pb in zip(a.getdata(), b.getdata())
+           if abs(pa[0] - pb[0]) > 16 or abs(pa[3] - pb[3]) > 16)
+check("convert persp text near-identical", diff < a.width * a.height * 0.01)
+# outline only on explicit export opt-in
+man = jrun("export-separate", tdoc, f"{ROOT}/text-sep2")
+check("no outline by default", "outline" not in man["texts"][0])
+man = jrun("export-separate", tdoc, f"{ROOT}/text-sep3", "--outline-text")
+check("outline opt-in", len(man["texts"][0]["outline"]) > 0)
+
+
 print(f"{PASS} PASS")

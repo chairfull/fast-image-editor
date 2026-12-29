@@ -96,10 +96,32 @@ pins a node to one frame (-1 = all).
 Instances/stamps form a DAG: transitive self-reference rejected on
 insert and load, cycle path reported. Render depth cap 16.
 
+## Text, shapes, perspective
+- Text node: `text`, `font{family,style,path?,hash?,fallbacks?}` (path
+  relative to doc when possible; fonts are **never packed**), size,
+  letter-spacing, line-height, box width, align, colour, stroke, anchor
+  (tl..br), cached `layout{lines[{text,x,y,baseline,width,glyphs[{id,x,y,
+  advance}]}],bounds,ascent,descent,codepoints,font_status}`. Manifest
+  top-level `fonts[]` lists required fonts + glyph codepoints used —
+  pollable without decoding tiles (`fonts`, `inspect --fonts` add
+  resolved/missing status). Resolution: linked path → shared folder
+  (`$PHOTON_PAINT_FONT_DIR` or `~/.local/share/photon-paint/fonts`) →
+  system → fallback chain → bundled DejaVu Sans. Outline paths are an
+  explicit export opt-in only (`export-separate --outline-text`).
+- Shape node: `shape` kind, `size`/`points`/`ctrls`, fill (+`fill2`
+  gradient), stroke/cap/join/dash, semantic `tag`. Tagged areas default
+  to `export:data`: in the export manifest (`shapes[]`, px + normalized
+  points), ghosted in GUI, absent from flattened pixels.
+- Perspective: `perspective{corners[4] (node-local, TL TR BR BL),
+  tilt_x, tilt_y, distance}` on any visual node/group/instance. Corners
+  authoritative; tilt regenerates them from local bounds. No scene
+  camera. Export manifest carries quad corners; exports bake the warp.
+
 ## Export
 - Flatten: PNG/WebP.
 - Separate: trimmed PNG per unit + `manifest.json` (trim, origin offset,
-  markers in unit coords, variant groups, clips, stamps). Separate node =
+  markers in unit coords, variant groups, clips, stamps, texts, shapes,
+  fonts, perspectives). Separate node =
   whole subtree one unit; flatten merges into the parent unit; inherit
   group recurses so separate children still split out; omit/data no image.
   A variant-assigned unit renders with its own option selected.

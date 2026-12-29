@@ -99,3 +99,8 @@ bench-layer AV1 numbers (SVT crf35: 0.07 MiB/12 layers, α dropped) are
 inflated by smooth-gradient content; needs realistic-detail + alpha +
 FX-6300 encode-heat measurement first. WebP near-lossless measured
 42.15 MiB — no win, not chased.
+
+Slice 5 text/shapes/perspective (VM, median 5): demo doc 960×600 (gradient
+shape, perspective board + text sign, hitbox polygon, spawn ellipse,
+caption) = **11,510 bytes** .ppaint; export PNG 124 ms, `fonts` poll
+58 ms, `inspect` 62 ms (process startup included).

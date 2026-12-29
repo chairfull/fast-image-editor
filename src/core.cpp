@@ -19,6 +19,13 @@
 #include <vector>
 #include <atomic>
 #include <QSettings>
+#include <QFontDatabase>
+#include <QFontMetricsF>
+#include <QTextLayout>
+#include <QGlyphRun>
+#include <QStandardPaths>
+#include <QXmlStreamReader>
+#include <QGuiApplication>
 #include <QProcess>
 #include <QTemporaryFile>
 #include <dlfcn.h>
@@ -519,6 +526,38 @@ QJsonObject Node::toJson() const {
     } else if (type == "marker") {
         QJsonArray a; for (auto &m : markers) a.append(m.toJson());
         o["markers"] = a;
+    } else if (type == "text") {
+        o["text"] = text;
+        QJsonObject fr{{"family", fontFamily}, {"style", fontStyle}};
+        if (!fontPath.isEmpty()) fr["path"] = fontPath;
+        if (!fontHash.isEmpty()) fr["hash"] = fontHash;
+        if (!fontFallbacks.isEmpty()) fr["fallbacks"] = QJsonArray::fromStringList(fontFallbacks);
+        o["font"] = fr;
+        o["font_size"] = fontSize; o["letter_spacing"] = letterSpacing;
+        o["line_height"] = lineHeight; o["box_w"] = boxW;
+        o["align"] = align; o["color"] = textColor; o["anchor"] = anchor;
+        if (textStrokeW > 0) { o["stroke_w"] = textStrokeW; o["stroke_color"] = strokeColor; }
+        if (!textLayout.isEmpty()) o["layout"] = textLayout;
+    } else if (type == "shape") {
+        o["shape"] = shapeKind;
+        o["size"] = QJsonArray{shapeW, shapeH};
+        if (shapeKind == "rounded") o["radius"] = cornerRadius;
+        auto pts = [](const QVector<QPointF> &v) {
+            QJsonArray a; for (auto &pt : v) a.append(QJsonArray{pt.x(), pt.y()}); return a;
+        };
+        if (!shapePoints.isEmpty()) o["points"] = pts(shapePoints);
+        if (!shapeCtrls.isEmpty()) o["ctrls"] = pts(shapeCtrls);
+        o["fill"] = fill;
+        if (!fill2.isEmpty()) o["fill2"] = fill2;
+        o["stroke"] = shapeStroke; o["stroke_w"] = shapeStrokeW;
+        o["cap"] = strokeCap; o["join"] = strokeJoin;
+        if (!dash.isEmpty()) o["dash"] = dash;
+        o["tag"] = semanticTag;
+    }
+    if (hasPersp) {
+        QJsonArray a; for (auto &pt : perspCorners) a.append(QJsonArray{pt.x(), pt.y()});
+        o["perspective"] = QJsonObject{{"corners", a}, {"tilt_x", tiltX},
+                                       {"tilt_y", tiltY}, {"distance", perspDist}};
     }
     return o;
 }
@@ -570,6 +609,57 @@ Node Node::fromJson(const QJsonObject &o) {
     if (g.size() == 2) { n.gridW = g[0].toDouble(64); n.gridH = g[1].toDouble(64); }
     for (auto v : o["placements"].toArray()) n.placements.append(Placement::fromJson(v.toObject()));
     for (auto v : o["markers"].toArray()) n.markers.append(Marker::fromJson(v.toObject()));
+    n.text = o["text"].toString();
+    {
+        QJsonObject fr = o["font"].toObject();
+        n.fontFamily = fr["family"].toString("DejaVu Sans");
+        n.fontStyle = fr["style"].toString("Regular");
+        n.fontPath = fr["path"].toString();
+        n.fontHash = fr["hash"].toString();
+        for (auto v : fr["fallbacks"].toArray()) n.fontFallbacks.append(v.toString());
+    }
+    n.fontSize = o["font_size"].toDouble(48);
+    n.letterSpacing = o["letter_spacing"].toDouble(0);
+    n.lineHeight = o["line_height"].toDouble(1.0);
+    n.boxW = o["box_w"].toDouble(0);
+    n.align = o["align"].toString("left");
+    n.textColor = o["color"].toString("#1e1e1e");
+    n.anchor = o["anchor"].toString("tl");
+    n.textStrokeW = o["stroke_w"].toDouble(0);
+    n.strokeColor = o["stroke_color"].toString("#000000");
+    n.textLayout = o["layout"].toObject();
+    n.shapeKind = o["shape"].toString("rect");
+    {
+        QJsonArray sz = o["size"].toArray();
+        if (sz.size() == 2) { n.shapeW = sz[0].toDouble(100); n.shapeH = sz[1].toDouble(100); }
+    }
+    n.cornerRadius = o["radius"].toDouble(12);
+    auto readPts = [](const QJsonArray &a) {
+        QVector<QPointF> v;
+        for (auto x : a) { QJsonArray pt = x.toArray();
+            if (pt.size() == 2) v.append({pt[0].toDouble(), pt[1].toDouble()}); }
+        return v;
+    };
+    n.shapePoints = readPts(o["points"].toArray());
+    n.shapeCtrls = readPts(o["ctrls"].toArray());
+    n.fill = o["fill"].toString("#3a7bd5");
+    n.fill2 = o["fill2"].toString();
+    n.shapeStroke = o["stroke"].toString("#1e1e1e");
+    if (n.type == "shape") n.shapeStrokeW = o["stroke_w"].toDouble(2);
+    n.strokeCap = o["cap"].toString("round");
+    n.strokeJoin = o["join"].toString("round");
+    n.dash = o["dash"].toString();
+    n.semanticTag = o["tag"].toString("none");
+    {
+        QJsonObject pe = o["perspective"].toObject();
+        if (!pe.isEmpty()) {
+            n.perspCorners = readPts(pe["corners"].toArray());
+            n.tiltX = pe["tilt_x"].toDouble(0);
+            n.tiltY = pe["tilt_y"].toDouble(0);
+            n.perspDist = pe["distance"].toDouble(800);
+            n.hasPersp = n.perspCorners.size() == 4;
+        }
+    }
     return n;
 }
 QJsonObject Symbol::toJson() const {
@@ -632,6 +722,40 @@ QJsonObject Document::manifest() const {
                   {"source_default", sourceDefault}};
     QJsonArray a; for (auto &s : symbols) a.append(s.toJson());
     o["symbols"] = a;
+    // pollable font requirements (referenced, never packed)
+    QMap<QString, QJsonObject> fonts;
+    QMap<QString, QSet<uint>> glyphs;
+    std::function<void(const QVector<Node> &)> walk = [&](const QVector<Node> &ns) {
+        for (auto &n : ns) {
+            if (n.type == "text") {
+                QString key = n.fontFamily + "|" + n.fontStyle + "|" + n.fontPath;
+                if (!fonts.contains(key)) {
+                    QJsonObject fr{{"family", n.fontFamily}, {"style", n.fontStyle}};
+                    if (!n.fontPath.isEmpty()) fr["path"] = n.fontPath;
+                    if (!n.fontHash.isEmpty()) fr["hash"] = n.fontHash;
+                    if (!n.fontFallbacks.isEmpty())
+                        fr["fallbacks"] = QJsonArray::fromStringList(n.fontFallbacks);
+                    fonts[key] = fr;
+                }
+                for (uint cp : n.text.toUcs4()) glyphs[key].insert(cp);
+            }
+            walk(n.children);
+        }
+    };
+    for (auto &s : symbols) walk(s.nodes);
+    if (!fonts.isEmpty()) {
+        QJsonArray fa;
+        for (auto it = fonts.begin(); it != fonts.end(); ++it) {
+            QJsonObject fr = it.value();
+            QJsonArray g;
+            QList<uint> sorted = glyphs[it.key()].values();
+            std::sort(sorted.begin(), sorted.end());
+            for (uint cp : sorted) g.append(int(cp));
+            fr["glyphs"] = g;
+            fa.append(fr);
+        }
+        o["fonts"] = fa;
+    }
     return o;
 }
 bool Document::fromManifest(const QJsonObject &o, Document &doc, QString *err) {
@@ -749,7 +873,7 @@ bool groupNodes(Symbol &sym, const QStringList &ids, const QString &name, QStrin
     if (groupId) *groupId = g.id;
     return true;
 }
-bool ungroupNode(Symbol &sym, const QString &id, QString *err) {
+bool ungroupNode(Symbol &sym, const QString &id, QString *err, Document *doc) {
     Node *parent = nullptr;
     QVector<Node> *list = parentList(sym, id, &parent);
     if (!list) { if (err) *err = "no such layer"; return false; }
@@ -760,7 +884,7 @@ bool ungroupNode(Symbol &sym, const QString &id, QString *err) {
     list->remove(at);
     for (int i = 0; i < g.children.size(); i++) {
         Node c = g.children[i];
-        QTransform xf = g.transform() * c.transform();
+        QTransform xf = c.transform() * g.transform(); // Qt: left first
         c.x = xf.dx(); c.y = xf.dy();
         double sx = std::sqrt(xf.m11() * xf.m11() + xf.m12() * xf.m12());
         double sy = std::sqrt(xf.m21() * xf.m21() + xf.m22() * xf.m22());
@@ -775,6 +899,42 @@ bool ungroupNode(Symbol &sym, const QString &id, QString *err) {
         if (c.exportMode == "inherit") c.exportMode = g.exportMode;
         if (c.variantGroup.isEmpty()) { c.variantGroup = g.variantGroup; c.variantOption = g.variantOption; }
         c.filters = g.filters + c.filters;
+        if (g.hasPersp && g.perspCorners.size() == 4) {
+            // map child corners through group quad, back into child-local
+            QRectF gb;
+            if (doc) {
+                Node gg = g; clearPerspective(gg);
+                gb = nodeLocalBounds(*doc, gg);
+            } else {
+                for (auto &ch : g.children) {
+                    QRectF b = ch.transform().mapRect(QRectF(0, 0, 1, 1));
+                    gb = gb.isNull() ? b : gb.united(b);
+                }
+            }
+            QPolygonF src({gb.topLeft(), gb.topRight(), gb.bottomRight(), gb.bottomLeft()});
+            QTransform hom;
+            QTransform::quadToQuad(src, QPolygonF(g.perspCorners), hom);
+            QVector<QPointF> childCorners;
+            if (g.children[i].hasPersp) childCorners = g.children[i].perspCorners;
+            else if (doc) {
+                QRectF cb = nodeLocalBounds(*doc, g.children[i]);
+                childCorners = {cb.topLeft(), cb.topRight(), cb.bottomRight(), cb.bottomLeft()};
+            }
+            if (childCorners.size() == 4) {
+                bool ok = false;
+                QTransform inv = xf.inverted(&ok);
+                QVector<QPointF> mapped;
+                for (auto &corner : childCorners) {
+                    QPointF inGroup = g.children[i].transform().map(corner);
+                    QPointF warped = hom.map(inGroup);
+                    QPointF parent = g.transform().map(warped);
+                    mapped.append(ok ? inv.map(parent) : corner);
+                }
+                c.hasPersp = true;
+                c.perspCorners = mapped;
+                c.tiltX = g.tiltX; c.tiltY = g.tiltY; c.perspDist = g.perspDist;
+            }
+        }
         list->insert(at + i, c);
     }
     return true;
@@ -883,6 +1043,8 @@ QRectF nodeLocalBounds(Document &doc, const Node &node) {
         const Symbol *t = doc.symbol(node.symbolId);
         return QRectF(0, 0, t ? qMax(1, t->w) : node.gridW, t ? qMax(1, t->h) : node.gridH);
     }
+    if (node.type == "text") return textLocalBounds(doc, node);
+    if (node.type == "shape") return shapeLocalBounds(node);
     if (node.type == "marker") {
         QRectF out;
         for (auto &m : node.markers) {
@@ -896,6 +1058,11 @@ QRectF nodeLocalBounds(Document &doc, const Node &node) {
     return QRectF(0, 0, 1, 1);
 }
 QRectF nodeParentBounds(Document &doc, const Node &node) {
+    if (node.hasPersp && node.perspCorners.size() == 4) {
+        QPolygonF poly;
+        for (auto &c : node.perspCorners) poly.append(node.transform().map(c));
+        return poly.boundingRect();
+    }
     return node.transform().mapRect(nodeLocalBounds(doc, node));
 }
 int symbolInstanceCount(const Document &doc, const QString &symbolId) {
@@ -975,6 +1142,8 @@ bool convertToSymbol(Document &doc, Symbol &parentIn, const QStringList &ids,
     inst.name = sym.name;
     inst.symbolId = sym.id;
     inst.x = origin.x(); inst.y = origin.y();
+    QRectF singleLocalBounds;
+    QVector<QPointF> singleQuadDst;
     for (int i : idx) {
         Node copy = (*list)[i];
         reidDeep(copy);
@@ -999,6 +1168,15 @@ bool convertToSymbol(Document &doc, Symbol &parentIn, const QStringList &ids,
             inst.variantOption = copy.variantOption;
             inst.frame = copy.frame;
             inst.tags = copy.tags;
+            if (copy.hasPersp) {
+                inst.hasPersp = true;
+                inst.tiltX = copy.tiltX; inst.tiltY = copy.tiltY;
+                inst.perspDist = copy.perspDist;
+                singleLocalBounds = nodeLocalBounds(doc, (*list)[i]);
+                for (auto &c : copy.perspCorners)
+                    singleQuadDst.append((*list)[i].transform().map(c) - origin);
+                clearPerspective(copy);
+            }
             copy.visible = true; copy.opacity = 1; copy.blend = "normal";
             copy.exportMode = "inherit"; copy.filters.clear();
             copy.variantGroup.clear(); copy.variantOption.clear();
@@ -1007,6 +1185,35 @@ bool convertToSymbol(Document &doc, Symbol &parentIn, const QStringList &ids,
             sym.clips.clear();
         }
         sym.nodes.append(copy);
+    }
+    if (single && inst.hasPersp && singleQuadDst.size() == 4 && !sym.nodes.isEmpty()) {
+        // Symbol must contain the unwarped inner node; instance quad is the
+        // homography taking inner bounds corners to the original quad,
+        // applied to the symbol rect (render-identical warp).
+        Node &inner = sym.nodes[0];
+        QRectF extent = inner.transform().mapRect(singleLocalBounds);
+        double shiftX = extent.left() < 0 ? -extent.left() : 0;
+        double shiftY = extent.top() < 0 ? -extent.top() : 0;
+        inner.x += shiftX; inner.y += shiftY;
+        extent.translate(shiftX, shiftY);
+        sym.w = qMax(sym.w, int(std::ceil(extent.right())));
+        sym.h = qMax(sym.h, int(std::ceil(extent.bottom())));
+        QVector<QPointF> src;
+        for (auto &c : QVector<QPointF>{singleLocalBounds.topLeft(),
+                                        singleLocalBounds.topRight(),
+                                        singleLocalBounds.bottomRight(),
+                                        singleLocalBounds.bottomLeft()})
+            src.append(inner.transform().map(c));
+        QTransform hom;
+        if (QTransform::quadToQuad(QPolygonF(src), QPolygonF(singleQuadDst), hom)) {
+            inst.perspCorners.clear();
+            for (auto &c : QVector<QPointF>{{0, 0}, {double(sym.w), 0},
+                                            {double(sym.w), double(sym.h)},
+                                            {0, double(sym.h)}})
+                inst.perspCorners.append(hom.map(c));
+        } else {
+            inst.perspCorners = singleQuadDst;
+        }
     }
     int insertAt = idx.last() - int(idx.size()) + 1;
     doc.symbols.append(sym); // may reallocate: re-find parent/list
@@ -1159,6 +1366,8 @@ bool breakApartInstance(Document &doc, Symbol &parent, const QString &nodeId,
     g.frame = inst.frame; g.tags = inst.tags;
     g.x = inst.x; g.y = inst.y; g.scaleX = inst.scaleX; g.scaleY = inst.scaleY;
     g.rotation = inst.rotation; g.flipX = inst.flipX; g.flipY = inst.flipY;
+    g.hasPersp = inst.hasPersp; g.perspCorners = inst.perspCorners;
+    g.tiltX = inst.tiltX; g.tiltY = inst.tiltY; g.perspDist = inst.perspDist;
     for (auto &c0 : target->nodes) {
         Node c = c0;
         if (!c.variantGroup.isEmpty()) {
@@ -1895,6 +2104,393 @@ QRect alphaBBox(const QImage &imgIn) {
     return {minX, minY, maxX - minX + 1, maxY - minY + 1};
 }
 
+// ---- text / fonts / shapes / perspective ----
+// Fonts are referenced (path hint + family + hash), never packed into the
+// .ppaint. Resolution: linked path -> shared font folder -> system ->
+// fallback chain -> bundled DejaVu Sans. Layout (glyphs/advances/lines) is
+// cached in the manifest; pixels are rasterized at render scale, not baked.
+QString sharedFontDir() {
+    QString env = qEnvironmentVariable("PHOTON_PAINT_FONT_DIR");
+    if (!env.isEmpty()) return env;
+    QString base = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
+    if (base.isEmpty()) base = QDir::homePath() + "/.local/share";
+    return base + "/photon-paint/fonts";
+}
+static QFont styledFont(const QString &family, const QString &style, double size,
+                        double letterSpacing) {
+    QFont f(family);
+    f.setPixelSize(qMax(1, int(std::round(size))));
+    QString st = style.toLower();
+    if (st.contains("bold")) f.setBold(true);
+    if (st.contains("italic") || st.contains("oblique")) f.setItalic(true);
+    if (letterSpacing != 0) f.setLetterSpacing(QFont::AbsoluteSpacing, letterSpacing);
+    return f;
+}
+static QString loadFontFile(const QString &path) {
+    static QHash<QString, QString> cache;
+    if (cache.contains(path)) return cache[path];
+    int id = QFontDatabase::addApplicationFont(path);
+    QString fam = id >= 0 ? QFontDatabase::applicationFontFamilies(id).value(0) : QString();
+    cache[path] = fam;
+    return fam;
+}
+static QString builtinFontFamily() {
+    static QString fam;
+    if (fam.isEmpty()) {
+        int id = QFontDatabase::addApplicationFont(":/photon-paint/DejaVuSans.ttf");
+        fam = id >= 0 ? QFontDatabase::applicationFontFamilies(id).value(0)
+                      : QString("DejaVu Sans");
+    }
+    return fam;
+}
+FontResolution resolveFont(const Document &doc, const Node &node) {
+    FontResolution r;
+    auto finish = [&](const QString &family, const QString &status,
+                      const QString &path, bool missing) {
+        r.font = styledFont(family, node.fontStyle, node.fontSize, node.letterSpacing);
+        r.status = status; r.resolvedPath = path; r.familyUsed = family;
+        r.missing = missing;
+        return r;
+    };
+    if (!qobject_cast<QGuiApplication *>(QCoreApplication::instance())) {
+        // headless core-only process: no font engine; layout stays cached
+        r.font = QFont(node.fontFamily);
+        r.status = "unresolved"; r.familyUsed = node.fontFamily; r.missing = true;
+        return r;
+    }
+    // 1. linked path (relative to document, then as given)
+    if (!node.fontPath.isEmpty()) {
+        QStringList cands;
+        if (!doc.filePath.isEmpty())
+            cands << QFileInfo(doc.filePath).absoluteDir().filePath(node.fontPath);
+        cands << node.fontPath;
+        for (auto &c : cands) {
+            if (QFile::exists(c)) {
+                QString fam = loadFontFile(c);
+                if (!fam.isEmpty()) return finish(fam, "linked", c, false);
+            }
+        }
+    }
+    // 2. shared font folder: file whose family matches, or name matches
+    {
+        QDir dir(sharedFontDir());
+        if (dir.exists()) {
+            QString want = node.fontFamily;
+            want.remove(' '); want = want.toLower();
+            for (auto &fi : dir.entryInfoList({"*.ttf", "*.otf", "*.ttc", "*.woff", "*.woff2"},
+                                              QDir::Files)) {
+                QString base = fi.completeBaseName();
+                base.remove(' '); base.remove('-'); base.remove('_');
+                QString fam = loadFontFile(fi.absoluteFilePath());
+                if (fam.compare(node.fontFamily, Qt::CaseInsensitive) == 0 ||
+                    base.toLower().startsWith(want))
+                    return finish(fam.isEmpty() ? node.fontFamily : fam, "shared",
+                                  fi.absoluteFilePath(), false);
+            }
+        }
+    }
+    // 3. system fonts
+    for (auto &fam : QFontDatabase::families())
+        if (fam.compare(node.fontFamily, Qt::CaseInsensitive) == 0)
+            return finish(fam, "system", {}, false);
+    // 4. fallback chain (system families)
+    for (auto &fb : node.fontFallbacks)
+        for (auto &fam : QFontDatabase::families())
+            if (fam.compare(fb, Qt::CaseInsensitive) == 0)
+                return finish(fam, "fallback", {}, true);
+    // 5. bundled built-in
+    return finish(builtinFontFamily(), "builtin", {}, true);
+}
+static QPointF anchorOffset(const QString &anchor, double w, double h) {
+    double fx = anchor.endsWith('c') ? 0.5 : anchor.endsWith('r') ? 1.0 : 0.0;
+    double fy = anchor.startsWith('m') ? 0.5 : anchor.startsWith('b') ? 1.0 : 0.0;
+    return {-fx * w, -fy * h};
+}
+QJsonObject layoutText(Document &doc, const Node &node) {
+    FontResolution fr = resolveFont(doc, node);
+    QFont font = fr.font;
+    QFontMetricsF fm(font);
+    double lineH = fm.height() * qMax(0.1, node.lineHeight);
+    QTextOption opt;
+    opt.setAlignment(node.align == "center" ? Qt::AlignHCenter
+                     : node.align == "right" ? Qt::AlignRight : Qt::AlignLeft);
+    if (node.boxW > 0) opt.setWrapMode(QTextOption::WordWrap);
+    else opt.setWrapMode(QTextOption::NoWrap);
+    QJsonArray lines;
+    double maxW = 0, y = 0;
+    QStringList paras = node.text.split('\n');
+    for (auto &para : paras) {
+        QTextLayout layout(para, font);
+        layout.setTextOption(opt);
+        layout.beginLayout();
+        bool any = false;
+        while (true) {
+            QTextLine line = layout.createLine();
+            if (!line.isValid()) break;
+            any = true;
+            line.setLineWidth(node.boxW > 0 ? node.boxW : 1e7);
+            double lw = line.naturalTextWidth();
+            double lx = node.align == "center" ? (qMax(node.boxW, lw) - lw) / 2
+                        : node.align == "right" ? qMax(node.boxW, lw) - lw : 0;
+            line.setPosition({lx, y});
+            QJsonArray glyphs;
+            for (auto &run : layout.glyphRuns(line.textStart(), line.textLength())) {
+                auto idx = run.glyphIndexes();
+                auto pos = run.positions();
+                for (int i = 0; i < idx.size() && i < pos.size(); i++) {
+                    double adv = i + 1 < pos.size() ? pos[i + 1].x() - pos[i].x() : 0;
+                    glyphs.append(QJsonObject{{"id", int(idx[i])},
+                                              {"x", pos[i].x()}, {"y", pos[i].y()},
+                                              {"advance", adv}});
+                }
+            }
+            lines.append(QJsonObject{
+                {"text", para.mid(line.textStart(), line.textLength())},
+                {"x", lx}, {"y", y}, {"baseline", y + fm.ascent()},
+                {"width", lw}, {"glyphs", glyphs}});
+            maxW = qMax(maxW, lx + lw);
+            y += lineH;
+            if (line.textStart() + line.textLength() >= para.size()) break;
+        }
+        layout.endLayout();
+        if (!any) y += lineH;
+    }
+    double w = node.boxW > 0 ? node.boxW : maxW;
+    double h = qMax(lineH, y);
+    QPointF off = anchorOffset(node.anchor, w, h);
+    QJsonArray cps;
+    QSet<uint> seen;
+    QVector<int> cpList;
+    for (uint cp : node.text.toUcs4())
+        if (!seen.contains(cp)) { seen.insert(cp); cpList.append(int(cp)); }
+    std::sort(cpList.begin(), cpList.end());
+    for (int cp : cpList) cps.append(cp);
+    return {{"bounds", QJsonObject{{"x", off.x()}, {"y", off.y()}, {"w", w}, {"h", h}}},
+            {"ascent", fm.ascent()}, {"descent", fm.descent()},
+            {"line_height", lineH}, {"lines", lines}, {"codepoints", cps},
+            {"font_status", fr.status}, {"font_family_used", fr.familyUsed}};
+}
+void refreshTextLayout(Document &doc, Node &node) {
+    if (node.type != "text") return;
+    node.textLayout = layoutText(doc, node);
+    QJsonObject b = node.textLayout["bounds"].toObject();
+    node.contentW = int(std::ceil(b["w"].toDouble()));
+    node.contentH = int(std::ceil(b["h"].toDouble()));
+}
+QRectF textLocalBounds(Document &doc, const Node &node) {
+    QJsonObject b = node.textLayout["bounds"].toObject();
+    if (b.isEmpty() || node.textLayout["font_status"].toString() == "unresolved") {
+        Node copy = node;
+        QJsonObject l = layoutText(doc, copy);
+        b = l["bounds"].toObject();
+    }
+    double pad = node.textStrokeW;
+    return QRectF(b["x"].toDouble(), b["y"].toDouble(),
+                  qMax(1.0, b["w"].toDouble()), qMax(1.0, b["h"].toDouble()))
+        .adjusted(-pad, -pad, pad, pad);
+}
+QImage renderTextImage(Document &doc, const Node &node, double scale, QPointF *offsetOut) {
+    QRectF bounds = textLocalBounds(doc, node);
+    if (offsetOut) *offsetOut = bounds.topLeft();
+    int w = qMax(1, int(std::ceil(bounds.width() * scale)));
+    int h = qMax(1, int(std::ceil(bounds.height() * scale)));
+    QImage img(w, h, QImage::Format_RGBA8888);
+    img.fill(Qt::transparent);
+    FontResolution fr = resolveFont(doc, node);
+    QPainter p(&img);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setRenderHint(QPainter::TextAntialiasing);
+    p.scale(scale, scale);
+    p.translate(-bounds.topLeft());
+    QPointF off = bounds.topLeft() + QPointF(node.textStrokeW, node.textStrokeW);
+    p.translate(off);
+    QFont font = fr.font;
+    if (node.textStrokeW > 0) {
+        QPainterPath path;
+        QFontMetricsF fm(font);
+        double lineH = fm.height() * qMax(0.1, node.lineHeight);
+        double yy = 0;
+        for (auto &para : node.text.split('\n')) {
+            double lw = fm.horizontalAdvance(para);
+            double lx = node.align == "center" ? (qMax(node.boxW, lw) - lw) / 2
+                        : node.align == "right" ? qMax(node.boxW, lw) - lw : 0;
+            path.addText(lx, yy + fm.ascent(), font, para);
+            yy += lineH;
+        }
+        p.setPen(QPen(QColor(node.strokeColor), node.textStrokeW * 2,
+                      Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.setBrush(QColor(node.textColor));
+        p.drawPath(path);
+    } else {
+        p.setFont(font);
+        p.setPen(QColor(node.textColor));
+        QTextOption opt;
+        opt.setAlignment(node.align == "center" ? Qt::AlignHCenter
+                         : node.align == "right" ? Qt::AlignRight : Qt::AlignLeft);
+        opt.setWrapMode(node.boxW > 0 ? QTextOption::WordWrap : QTextOption::NoWrap);
+        QFontMetricsF fm(font);
+        double lineH = fm.height() * qMax(0.1, node.lineHeight);
+        double yy = 0;
+        for (auto &para : node.text.split('\n')) {
+            QTextLayout layout(para, font);
+            layout.setTextOption(opt);
+            layout.beginLayout();
+            while (true) {
+                QTextLine line = layout.createLine();
+                if (!line.isValid()) break;
+                line.setLineWidth(node.boxW > 0 ? node.boxW : 1e7);
+                double lw = line.naturalTextWidth();
+                double lx = node.align == "center" ? (qMax(node.boxW, lw) - lw) / 2
+                            : node.align == "right" ? qMax(node.boxW, lw) - lw : 0;
+                line.setPosition({lx, yy});
+                line.draw(&p, {0, 0});
+                yy += lineH;
+                if (line.textStart() + line.textLength() >= para.size()) break;
+            }
+            layout.endLayout();
+        }
+    }
+    p.end();
+    return img;
+}
+QPainterPath shapePath(const Node &node) {
+    QPainterPath path;
+    if (node.shapeKind == "ellipse") {
+        path.addEllipse(QRectF(0, 0, node.shapeW, node.shapeH));
+    } else if (node.shapeKind == "rounded") {
+        path.addRoundedRect(QRectF(0, 0, node.shapeW, node.shapeH),
+                            node.cornerRadius, node.cornerRadius);
+    } else if (node.shapeKind == "polygon" || node.shapeKind == "polyline") {
+        if (!node.shapePoints.isEmpty()) {
+            path.moveTo(node.shapePoints[0]);
+            for (int i = 1; i < node.shapePoints.size(); i++) path.lineTo(node.shapePoints[i]);
+            if (node.shapeKind == "polygon") path.closeSubpath();
+        }
+    } else if (node.shapeKind == "path") {
+        if (!node.shapePoints.isEmpty()) {
+            path.moveTo(node.shapePoints[0]);
+            for (int i = 1; i < node.shapePoints.size(); i++) {
+                int ci = (i - 1) * 2;
+                if (ci + 1 < node.shapeCtrls.size())
+                    path.cubicTo(node.shapeCtrls[ci], node.shapeCtrls[ci + 1],
+                                 node.shapePoints[i]);
+                else
+                    path.lineTo(node.shapePoints[i]);
+            }
+        }
+    } else {
+        path.addRect(QRectF(0, 0, node.shapeW, node.shapeH));
+    }
+    return path;
+}
+QRectF shapeLocalBounds(const Node &node) {
+    QRectF b = shapePath(node).boundingRect();
+    double pad = node.shapeStrokeW / 2 + 1;
+    if (b.isNull() || b.width() <= 0) b = QRectF(0, 0, qMax(1.0, node.shapeW), qMax(1.0, node.shapeH));
+    return b.adjusted(-pad, -pad, pad, pad);
+}
+QImage renderShapeImage(Document &doc, const Node &node, double scale, QPointF *offsetOut) {
+    Q_UNUSED(doc);
+    QRectF bounds = shapeLocalBounds(node);
+    if (offsetOut) *offsetOut = bounds.topLeft();
+    int w = qMax(1, int(std::ceil(bounds.width() * scale)));
+    int h = qMax(1, int(std::ceil(bounds.height() * scale)));
+    QImage img(w, h, QImage::Format_RGBA8888);
+    img.fill(Qt::transparent);
+    QPainter p(&img);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.scale(scale, scale);
+    p.translate(-bounds.topLeft());
+    QPainterPath path = shapePath(node);
+    bool noFill = node.fill.isEmpty() || node.fill == "none" ||
+                  node.shapeKind == "polyline" || node.shapeKind == "path";
+    if (!noFill) {
+        if (!node.fill2.isEmpty()) {
+            QRectF b = path.boundingRect();
+            QLinearGradient g(b.topLeft(), b.bottomRight());
+            g.setColorAt(0, QColor(node.fill));
+            g.setColorAt(1, QColor(node.fill2));
+            p.fillPath(path, g);
+        } else {
+            p.fillPath(path, QColor(node.fill));
+        }
+    }
+    if (node.shapeStrokeW > 0 && !node.shapeStroke.isEmpty() && node.shapeStroke != "none") {
+        QPen pen(QColor(node.shapeStroke), node.shapeStrokeW);
+        pen.setCapStyle(node.strokeCap == "flat" ? Qt::FlatCap
+                        : node.strokeCap == "square" ? Qt::SquareCap : Qt::RoundCap);
+        pen.setJoinStyle(node.strokeJoin == "miter" ? Qt::MiterJoin
+                         : node.strokeJoin == "bevel" ? Qt::BevelJoin : Qt::RoundJoin);
+        if (!node.dash.isEmpty()) {
+            QVector<qreal> pattern;
+            for (auto &part : node.dash.split(',')) pattern.append(part.toDouble());
+            if (!pattern.isEmpty()) pen.setDashPattern(pattern);
+        }
+        p.setPen(pen);
+        p.setBrush(Qt::NoBrush);
+        p.drawPath(path);
+    }
+    p.end();
+    return img;
+}
+QVector<QPointF> perspCornersFor(const QRectF &bounds, double tiltX, double tiltY,
+                                 double dist) {
+    // Rotate bounds corners around centre axes, project with distance.
+    // tiltY: around vertical axis (left/right edges recede); tiltX: horizontal.
+    double d = qMax(50.0, dist);
+    double ax = tiltX * M_PI / 180.0, ay = tiltY * M_PI / 180.0;
+    QPointF c = bounds.center();
+    QVector<QPointF> corners = {bounds.topLeft(), bounds.topRight(),
+                                bounds.bottomRight(), bounds.bottomLeft()};
+    QVector<QPointF> out;
+    for (auto &pt : corners) {
+        double x = pt.x() - c.x(), y = pt.y() - c.y(), z = 0;
+        // rotate Y then X
+        double x1 = x * std::cos(ay) + z * std::sin(ay);
+        double z1 = -x * std::sin(ay) + z * std::cos(ay);
+        double y2 = y * std::cos(ax) - z1 * std::sin(ax);
+        double z2 = y * std::sin(ax) + z1 * std::cos(ax);
+        double s = d / qMax(10.0, d + z2);
+        out.append({c.x() + x1 * s, c.y() + y2 * s});
+    }
+    return out;
+}
+bool setPerspective(Document &doc, Node &node, double tiltX, double tiltY, double dist,
+                    QString *err) {
+    if (node.type == "marker" || node.type == "stamp") {
+        if (err) *err = "perspective needs a visual node (not marker/stamp)";
+        return false;
+    }
+    node.tiltX = tiltX; node.tiltY = tiltY; node.perspDist = dist;
+    node.perspCorners = perspCornersFor(nodeLocalBounds(doc, node), tiltX, tiltY, dist);
+    node.hasPersp = true;
+    return true;
+}
+bool setPerspectiveCorners(Node &node, const QVector<QPointF> &corners, QString *err) {
+    if (corners.size() != 4) { if (err) *err = "perspective needs 4 corners"; return false; }
+    if (node.type == "marker" || node.type == "stamp") {
+        if (err) *err = "perspective needs a visual node (not marker/stamp)";
+        return false;
+    }
+    node.perspCorners = corners;
+    node.hasPersp = true;
+    return true;
+}
+void clearPerspective(Node &node) {
+    node.hasPersp = false;
+    node.perspCorners.clear();
+    node.tiltX = node.tiltY = 0;
+}
+static QTransform perspTransform(const QRectF &bounds, const QVector<QPointF> &corners) {
+    QPolygonF src({bounds.topLeft(), bounds.topRight(), bounds.bottomRight(),
+                   bounds.bottomLeft()});
+    QPolygonF dst(corners);
+    QTransform t;
+    if (QTransform::quadToQuad(src, dst, t)) return t;
+    return QTransform();
+}
+
+
 // ---- rendering ----
 QPainter::CompositionMode blendMode(const QString &b) {
     if (b == "multiply") return QPainter::CompositionMode_Multiply;
@@ -1992,10 +2588,12 @@ static QImage composeRasterScaled(Document &doc, const Node &node, double scale,
     p.end();
     return img;
 }
+
 void collectItems(Document &doc, const Symbol &sym, const QTransform &base, double opacity,
                   const QMap<QString, QString> &choices, int frame, int depth,
                   QVector<DrawItem> &items, QVector<PlacedMarker> *markers, double imgScale) {
     if (depth > MAX_DEPTH) return;
+    double rs = imgScale > 0 ? imgScale : 1.0; // rasterize scale for text/shape/persp
     for (auto &node : sym.nodes) {
         if (!node.visible || node.exportMode == "omit") continue;
         if (node.frame >= 0 && frame >= 0 && node.frame != frame) continue;
@@ -2003,31 +2601,77 @@ void collectItems(Document &doc, const Symbol &sym, const QTransform &base, doub
             QString chosen = choices.value(node.variantGroup, variantDefault(sym, node.variantGroup));
             if (!chosen.isEmpty() && chosen != node.variantOption) continue;
         }
-        QTransform xf = base * node.transform();
+        QTransform xf = node.transform() * base; // Qt: left applied first
         double op = opacity * node.opacity;
-        if (node.type == "raster") {
+        bool dataOnly = node.exportMode == "data";
+        if (node.hasPersp && node.perspCorners.size() == 4 &&
+            node.type != "marker" && node.type != "stamp") {
+            // render node flat in local bounds, warp quad (projective xf;
+            // GPU divides by w, QPainter CPU warp matches)
+            QRectF bounds = nodeLocalBounds(doc, node);
+            Node copy = node;
+            clearPerspective(copy);
+            copy.filters.clear(); copy.opacity = 1; copy.blend = "normal";
+            copy.exportMode = "inherit"; copy.visible = true;
+            copy.variantGroup.clear(); copy.variantOption.clear(); copy.frame = -1;
+            copy.x = -bounds.x(); copy.y = -bounds.y();
+            copy.scaleX = copy.scaleY = 1; copy.rotation = 0;
+            copy.flipX = copy.flipY = false;
+            Symbol tmp;
+            tmp.w = qMax(1, int(std::ceil(bounds.width())));
+            tmp.h = qMax(1, int(std::ceil(bounds.height())));
+            tmp.variantGroups = sym.variantGroups;
+            tmp.nodes = {copy};
+            DrawItem it;
+            it.img = renderSymbolCpu(doc, tmp, rs, choices, frame);
+            it.xf = QTransform::fromScale(1.0 / rs, 1.0 / rs) *
+                    QTransform::fromTranslate(bounds.x(), bounds.y()) *
+                    perspTransform(bounds, node.perspCorners) * xf;
+            it.filters = node.filters;
+            it.blend = node.blend; it.opacity = op; it.name = node.name;
+            it.dataOnly = dataOnly;
+            items.append(it);
+            if (markers && node.type == "group") {
+                Symbol mtmp; mtmp.w = sym.w; mtmp.h = sym.h; mtmp.nodes = node.children;
+                mtmp.variantGroups = sym.variantGroups;
+                QVector<DrawItem> sink;
+                collectItems(doc, mtmp, xf, op, choices, frame, depth + 1, sink, markers, imgScale);
+            }
+        } else if (node.type == "text" || node.type == "shape") {
+            DrawItem it;
+            QPointF off;
+            it.img = node.type == "text" ? renderTextImage(doc, node, rs, &off)
+                                         : renderShapeImage(doc, node, rs, &off);
+            it.xf = QTransform::fromScale(1.0 / rs, 1.0 / rs) *
+                    QTransform::fromTranslate(off.x(), off.y()) * xf;
+            it.filters = node.filters;
+            it.blend = node.blend; it.opacity = op; it.name = node.name;
+            it.dataOnly = dataOnly;
+            items.append(it);
+        } else if (node.type == "raster") {
             DrawItem it;
             QPoint off;
             if (imgScale < 1.0) {
                 it.img = composeRasterScaled(doc, node, imgScale, off);
-                it.xf = xf * QTransform::fromTranslate(off.x(), off.y()) *
-                        QTransform::fromScale(1.0 / imgScale, 1.0 / imgScale);
+                it.xf = QTransform::fromScale(1.0 / imgScale, 1.0 / imgScale) *
+                        QTransform::fromTranslate(off.x(), off.y()) * xf;
             } else {
                 it.img = composeRaster(doc, node);
                 off = rasterOffset(node);
-                it.xf = xf * QTransform::fromTranslate(off.x(), off.y());
+                it.xf = QTransform::fromTranslate(off.x(), off.y()) * xf;
             }
             it.filters = node.filters;
             it.blend = node.blend; it.opacity = op; it.name = node.name;
+            it.dataOnly = dataOnly;
             items.append(it);
         } else if (node.type == "group") {
-            if (!node.filters.isEmpty() || node.blend != "normal") {
+            if (!node.filters.isEmpty() || node.blend != "normal" || dataOnly) {
                 Symbol tmp; tmp.w = sym.w; tmp.h = sym.h; tmp.nodes = node.children;
                 tmp.variantGroups = sym.variantGroups;
                 DrawItem it;
                 it.img = renderSymbolCpu(doc, tmp, 1.0, choices, frame);
                 it.xf = xf; it.filters = node.filters; it.blend = node.blend;
-                it.opacity = op; it.name = node.name;
+                it.opacity = op; it.name = node.name; it.dataOnly = dataOnly;
                 items.append(it);
             } else {
                 Symbol tmp; tmp.w = sym.w; tmp.h = sym.h; tmp.nodes = node.children;
@@ -2038,11 +2682,11 @@ void collectItems(Document &doc, const Symbol &sym, const QTransform &base, doub
             const Symbol *target = doc.symbol(node.symbolId);
             if (!target) continue;
             int f = node.clipName.isEmpty() ? frame : clipFrameAbs(*target, node);
-            if (!node.filters.isEmpty() || node.blend != "normal") {
+            if (!node.filters.isEmpty() || node.blend != "normal" || dataOnly) {
                 DrawItem it;
                 it.img = renderSymbolCpu(doc, *target, 1.0, node.variantChoices, f);
                 it.xf = xf; it.filters = node.filters; it.blend = node.blend;
-                it.opacity = op; it.name = node.name;
+                it.opacity = op; it.name = node.name; it.dataOnly = dataOnly;
                 items.append(it);
             } else {
                 collectItems(doc, *target, xf, op, node.variantChoices, f, depth + 1, items, markers, imgScale);
@@ -2067,9 +2711,9 @@ void collectItems(Document &doc, const Symbol &sym, const QTransform &base, doub
                 px.scale(pl.scaleX * (pl.flipX ? -1 : 1), pl.scaleY * (pl.flipY ? -1 : 1));
                 DrawItem it;
                 it.img = cache[ckey];
-                it.xf = xf * px;
+                it.xf = px * xf;
                 it.filters = node.filters; it.blend = node.blend;
-                it.opacity = op; it.name = node.name;
+                it.opacity = op; it.name = node.name; it.dataOnly = dataOnly;
                 items.append(it);
             }
         } else if (node.type == "marker" && markers) {
@@ -2087,6 +2731,7 @@ QImage renderSymbolCpu(Document &doc, const Symbol &sym, double scale,
     QPainter p(&img);
     p.setRenderHint(QPainter::SmoothPixmapTransform);
     for (auto &it : items) {
+        if (it.dataOnly) continue; // semantic areas: data, not pixels
         QImage layer = applyFiltersCpu(it.img, it.filters);
         p.save();
         p.setOpacity(it.opacity);
@@ -2441,6 +3086,7 @@ static QByteArray makePreview(Document &doc) {
     QPainter p(&img);
     p.setRenderHint(QPainter::SmoothPixmapTransform);
     for (auto &it : items) {
+        if (it.dataOnly) continue; // semantic areas: data, not pixels
         QImage layer = applyFiltersCpu(it.img, it.filters);
         p.save();
         p.setOpacity(it.opacity);
@@ -2781,7 +3427,8 @@ QJsonObject inspectDocument(const QString &path, QString *err) {
             {"generation", doc.generation},
             {"file_bytes", QFileInfo(path).size()},
             {"preview_bytes", scan.preview.size()},
-            {"preview_width", preview.width()}, {"preview_height", preview.height()}};
+            {"preview_width", preview.width()}, {"preview_height", preview.height()},
+            {"fonts", fontsJson(doc)["fonts"]}};
 }
 bool unpackDocument(const QString &path, const QString &outDir, QString *err) {
     Document doc;
@@ -3330,7 +3977,8 @@ static QJsonArray markersJson(Document &doc, const QVector<PlacedMarker> &marker
     }
     return a;
 }
-bool exportSeparate(Document &doc, const QString &outDir, QString *err, QJsonObject *manifestOut) {
+bool exportSeparate(Document &doc, const QString &outDir, QString *err, QJsonObject *manifestOut,
+                    bool outlineText) {
     Symbol *root = doc.root();
     if (!root) { if (err) *err = "no root symbol"; return false; }
     QDir().mkpath(outDir);
@@ -3447,6 +4095,11 @@ bool exportSeparate(Document &doc, const QString &outDir, QString *err, QJsonObj
         cl.append(QJsonObject{{"name", c.name}, {"start", c.start}, {"end", c.end}, {"fps", c.fps}, {"mode", c.mode}});
     manifest["clips"] = cl;
     manifest["stamps"] = stampExportJson(doc)["stamps"];
+    QJsonObject data = exportDataJson(doc, outlineText);
+    manifest["texts"] = data["texts"];
+    manifest["shapes"] = data["shapes"];
+    manifest["fonts"] = data["fonts"];
+    if (data.contains("perspectives")) manifest["perspectives"] = data["perspectives"];
     QFile mf(outDir + "/manifest.json");
     if (!mf.open(QIODevice::WriteOnly)) { if (err) *err = "cannot write manifest.json"; return false; }
     mf.write(QJsonDocument(manifest).toJson(QJsonDocument::Indented));
@@ -3483,6 +4136,446 @@ QJsonObject stampExportJson(Document &doc) {
     }
     return {{"stamps", stamps}};
 }
+
+// ---- fonts poll / export data / SVG subset ----
+QJsonObject fontsJson(Document &doc) {
+    QJsonArray out;
+    for (auto v : doc.manifest()["fonts"].toArray()) {
+        QJsonObject fr = v.toObject();
+        Node probe;
+        probe.type = "text";
+        probe.fontFamily = fr.value("family").toString();
+        probe.fontStyle = fr.value("style").toString("Regular");
+        probe.fontPath = fr.value("path").toString();
+        probe.fontHash = fr.value("hash").toString();
+        for (auto f : fr.value("fallbacks").toArray()) probe.fontFallbacks.append(f.toString());
+        FontResolution r = resolveFont(doc, probe);
+        fr["status"] = r.status;
+        fr["missing"] = r.missing;
+        fr["family_used"] = r.familyUsed;
+        if (!r.resolvedPath.isEmpty()) fr["resolved_path"] = r.resolvedPath;
+        if (!probe.fontHash.isEmpty() && !r.resolvedPath.isEmpty())
+            fr["hash_mismatch"] = fileSha256(r.resolvedPath) != probe.fontHash;
+        out.append(fr);
+    }
+    return {{"fonts", out}, {"shared_font_dir", sharedFontDir()}};
+}
+static QJsonArray ptsJson(const QVector<QPointF> &pts, const QTransform &xf,
+                          double normW = 0, double normH = 0) {
+    QJsonArray a;
+    for (auto &pt : pts) {
+        QPointF q = xf.map(pt);
+        if (normW > 0) a.append(QJsonArray{q.x() / normW, q.y() / normH});
+        else a.append(QJsonArray{q.x(), q.y()});
+    }
+    return a;
+}
+static QJsonObject rectJson(const QRectF &r) {
+    return {{"x", r.x()}, {"y", r.y()}, {"w", r.width()}, {"h", r.height()}};
+}
+QJsonObject exportDataJson(Document &doc, bool outlineText) {
+    QJsonArray texts, shapes, persps;
+    const Symbol *root = doc.root();
+    if (!root) return {{"texts", texts}, {"shapes", shapes}, {"fonts", QJsonArray()}};
+    std::function<void(const Symbol &, const QTransform &,
+                       const QMap<QString, QString> &, int, int)> walk =
+        [&](const Symbol &sym, const QTransform &acc,
+            const QMap<QString, QString> &choices, int frame, int depth) {
+        if (depth > MAX_DEPTH) return;
+        for (auto &node : sym.nodes) {
+            if (!node.visible || node.exportMode == "omit") continue;
+            if (node.frame >= 0 && frame >= 0 && node.frame != frame) continue;
+            if (!node.variantGroup.isEmpty()) {
+                QString chosen = choices.value(node.variantGroup,
+                                               variantDefault(sym, node.variantGroup));
+                if (!chosen.isEmpty() && chosen != node.variantOption) continue;
+            }
+            QTransform xf = node.transform() * acc; // Qt: left applied first
+            QTransform nodeXf = xf;
+            if (node.hasPersp && node.perspCorners.size() == 4) {
+                nodeXf = perspTransform(nodeLocalBounds(doc, node), node.perspCorners) * xf;
+                persps.append(QJsonObject{
+                    {"name", node.name}, {"type", node.type},
+                    {"corners", ptsJson(node.perspCorners, xf)},
+                    {"tilt_x", node.tiltX}, {"tilt_y", node.tiltY},
+                    {"distance", node.perspDist}});
+            }
+            if (node.type == "text") {
+                QJsonObject layout = node.textLayout.isEmpty() ? layoutText(doc, node)
+                                                               : node.textLayout;
+                QJsonObject lb = layout["bounds"].toObject();
+                QRectF bounds(lb["x"].toDouble(), lb["y"].toDouble(),
+                              lb["w"].toDouble(), lb["h"].toDouble());
+                QVector<QPointF> corners = {bounds.topLeft(), bounds.topRight(),
+                                            bounds.bottomRight(), bounds.bottomLeft()};
+                QPolygonF poly;
+                for (auto &c : corners) poly.append(nodeXf.map(c));
+                FontResolution fr = resolveFont(doc, node);
+                QJsonArray lineTexts;
+                double firstBaseline = lb["y"].toDouble();
+                bool first = true;
+                for (auto lv : layout["lines"].toArray()) {
+                    QJsonObject l = lv.toObject();
+                    lineTexts.append(l["text"].toString());
+                    if (first) {
+                        firstBaseline = lb["y"].toDouble() + l["baseline"].toDouble();
+                        first = false;
+                    }
+                }
+                QPointF anchorPt = nodeXf.map(QPointF(0, 0));
+                QPointF basePt = nodeXf.map(QPointF(lb["x"].toDouble(), firstBaseline));
+                QJsonObject font{{"family", node.fontFamily}, {"style", node.fontStyle},
+                                 {"status", fr.status}, {"missing", fr.missing},
+                                 {"family_used", fr.familyUsed}};
+                if (!node.fontPath.isEmpty()) font["path"] = node.fontPath;
+                if (!node.fontHash.isEmpty()) font["hash"] = node.fontHash;
+                if (!node.fontFallbacks.isEmpty())
+                    font["fallbacks"] = QJsonArray::fromStringList(node.fontFallbacks);
+                QJsonObject entry{
+                    {"name", node.name}, {"text", node.text}, {"font", font},
+                    {"font_size", node.fontSize}, {"letter_spacing", node.letterSpacing},
+                    {"line_height", node.lineHeight}, {"align", node.align},
+                    {"color", node.textColor}, {"anchor", node.anchor},
+                    {"position", QJsonObject{{"x", anchorPt.x()}, {"y", anchorPt.y()}}},
+                    {"baseline", QJsonObject{{"x", basePt.x()}, {"y", basePt.y()}}},
+                    {"bounds", rectJson(poly.boundingRect())},
+                    {"corners", ptsJson(corners, nodeXf)},
+                    {"line_breaks", lineTexts}, {"layout", layout},
+                    {"export", node.exportMode}};
+                if (node.hasPersp)
+                    entry["perspective"] = QJsonObject{
+                        {"corners", ptsJson(node.perspCorners, xf)},
+                        {"tilt_x", node.tiltX}, {"tilt_y", node.tiltY},
+                        {"distance", node.perspDist}};
+                if (outlineText) {
+                    // explicit opt-in only: glyph outlines, not default storage
+                    QPainterPath path;
+                    for (auto lv : layout["lines"].toArray()) {
+                        QJsonObject l = lv.toObject();
+                        path.addText(lb["x"].toDouble() + l["x"].toDouble(),
+                                     lb["y"].toDouble() + l["baseline"].toDouble(),
+                                     fr.font, l["text"].toString());
+                    }
+                    QJsonArray polys;
+                    for (auto &sub : path.toSubpathPolygons()) {
+                        QVector<QPointF> pts(sub.begin(), sub.end());
+                        polys.append(ptsJson(pts, nodeXf));
+                    }
+                    entry["outline"] = polys;
+                }
+                texts.append(entry);
+            } else if (node.type == "shape") {
+                QVector<QPointF> pts = node.shapePoints;
+                if (pts.isEmpty()) {
+                    QRectF b(0, 0, node.shapeW, node.shapeH);
+                    pts = {b.topLeft(), b.topRight(), b.bottomRight(), b.bottomLeft()};
+                }
+                QPolygonF poly;
+                for (auto &pt : pts) poly.append(nodeXf.map(pt));
+                QJsonObject entry{
+                    {"name", node.name}, {"kind", node.shapeKind},
+                    {"tag", node.semanticTag},
+                    {"points", ptsJson(pts, nodeXf)},
+                    {"points_normalized", ptsJson(pts, nodeXf, doc.w, doc.h)},
+                    {"bounds", rectJson(poly.boundingRect())},
+                    {"fill", node.fill}, {"stroke", node.shapeStroke},
+                    {"stroke_w", node.shapeStrokeW}, {"export", node.exportMode}};
+                if (!node.fill2.isEmpty()) entry["fill2"] = node.fill2;
+                if (node.shapeKind == "rounded") entry["radius"] = node.cornerRadius;
+                if (!node.shapeCtrls.isEmpty())
+                    entry["ctrls"] = ptsJson(node.shapeCtrls, nodeXf);
+                if (node.hasPersp)
+                    entry["perspective"] = QJsonObject{
+                        {"corners", ptsJson(node.perspCorners, xf)},
+                        {"tilt_x", node.tiltX}, {"tilt_y", node.tiltY},
+                        {"distance", node.perspDist}};
+                shapes.append(entry);
+            } else if (node.type == "group") {
+                Symbol tmp; tmp.w = sym.w; tmp.h = sym.h; tmp.nodes = node.children;
+                tmp.variantGroups = sym.variantGroups;
+                walk(tmp, nodeXf, choices, frame, depth + 1);
+            } else if (node.type == "instance") {
+                const Symbol *target = doc.symbol(node.symbolId);
+                if (target) {
+                    int f = node.clipName.isEmpty() ? frame : clipFrameAbs(*target, node);
+                    walk(*target, nodeXf, node.variantChoices, f, depth + 1);
+                }
+            }
+        }
+    };
+    walk(*root, QTransform(), {}, -1, 0);
+    QJsonObject out{{"texts", texts}, {"shapes", shapes},
+                    {"fonts", fontsJson(doc)["fonts"]}};
+    if (!persps.isEmpty()) out["perspectives"] = persps;
+    return out;
+}
+static QString xmlEscape(const QString &s) {
+    QString o = s;
+    o.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+     .replace('"', "&quot;");
+    return o;
+}
+bool exportSvg(Document &doc, const QString &outPath, bool outlineText, QString *err) {
+    QJsonObject data = exportDataJson(doc, outlineText);
+    QString svg = QString("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%1\" "
+                          "height=\"%2\" viewBox=\"0 0 %1 %2\">\n").arg(doc.w).arg(doc.h);
+    for (auto v : data["shapes"].toArray()) {
+        QJsonObject sh = v.toObject();
+        QString pts;
+        for (auto pv : sh["points"].toArray()) {
+            QJsonArray pt = pv.toArray();
+            pts += QString("%1,%2 ").arg(pt[0].toDouble(), 0, 'f', 2)
+                                      .arg(pt[1].toDouble(), 0, 'f', 2);
+        }
+        QString kind = sh["kind"].toString();
+        QString tag = (kind == "polyline" || kind == "path") ? "polyline" : "polygon";
+        svg += QString("<%1 points=\"%2\" fill=\"%3\" stroke=\"%4\" stroke-width=\"%5\" "
+                       "data-tag=\"%6\" data-name=\"%7\"/>\n")
+                   .arg(tag, pts.trimmed(),
+                        sh["fill"].toString() == "none" ? "none" : sh["fill"].toString(),
+                        sh["stroke"].toString())
+                   .arg(sh["stroke_w"].toDouble())
+                   .arg(xmlEscape(sh["tag"].toString()), xmlEscape(sh["name"].toString()));
+    }
+    for (auto v : data["texts"].toArray()) {
+        QJsonObject t = v.toObject();
+        if (outlineText && t.contains("outline")) {
+            for (auto pv : t["outline"].toArray()) {
+                QString pts;
+                for (auto ptv : pv.toArray()) {
+                    QJsonArray pt = ptv.toArray();
+                    pts += QString("%1,%2 ").arg(pt[0].toDouble(), 0, 'f', 2)
+                                              .arg(pt[1].toDouble(), 0, 'f', 2);
+                }
+                svg += QString("<polygon points=\"%1\" fill=\"%2\"/>\n")
+                           .arg(pts.trimmed(), t["color"].toString());
+            }
+            continue;
+        }
+        QJsonObject base = t["baseline"].toObject();
+        QJsonObject font = t["font"].toObject();
+        svg += QString("<text x=\"%1\" y=\"%2\" font-family=\"%3\" font-size=\"%4\" "
+                       "fill=\"%5\" data-name=\"%6\">%7</text>\n")
+                   .arg(base["x"].toDouble(), 0, 'f', 2)
+                   .arg(base["y"].toDouble(), 0, 'f', 2)
+                   .arg(xmlEscape(font["family"].toString()))
+                   .arg(t["font_size"].toDouble())
+                   .arg(t["color"].toString(), xmlEscape(t["name"].toString()),
+                        xmlEscape(t["text"].toString()));
+    }
+    svg += "</svg>\n";
+    QFile f(outPath);
+    if (!f.open(QIODevice::WriteOnly)) { if (err) *err = "cannot write " + outPath; return false; }
+    f.write(svg.toUtf8());
+    return true;
+}
+static QMap<QString, QString> svgAttrs(const QXmlStreamAttributes &attrs) {
+    QMap<QString, QString> m;
+    for (auto &a : attrs) m[a.name().toString()] = a.value().toString();
+    for (auto &decl : m.value("style").split(';')) {
+        auto kv = decl.split(':');
+        if (kv.size() == 2) m[kv[0].trimmed()] = kv[1].trimmed();
+    }
+    return m;
+}
+static QVector<double> svgNumbers(const QString &s) {
+    QVector<double> out;
+    QRegularExpression re("-?\\d*\\.?\\d+(?:[eE][-+]?\\d+)?");
+    auto it = re.globalMatch(s);
+    while (it.hasNext()) out.append(it.next().captured().toDouble());
+    return out;
+}
+static QTransform svgTransform(const QString &s) {
+    QTransform xf;
+    QRegularExpression re("(translate|scale|rotate|matrix)\\s*\\(([^)]*)\\)");
+    auto it = re.globalMatch(s);
+    while (it.hasNext()) {
+        auto m = it.next();
+        QVector<double> n = svgNumbers(m.captured(2));
+        QString fn = m.captured(1);
+        if (fn == "translate" && n.size() >= 1)
+            xf = QTransform::fromTranslate(n[0], n.value(1)) * xf;
+        else if (fn == "scale" && n.size() >= 1)
+            xf = QTransform::fromScale(n[0], n.size() > 1 ? n[1] : n[0]) * xf;
+        else if (fn == "rotate" && n.size() >= 1) {
+            QTransform r;
+            if (n.size() >= 3) r.translate(n[1], n[2]);
+            r.rotate(n[0]);
+            if (n.size() >= 3) r.translate(-n[1], -n[2]);
+            xf = r * xf;
+        } else if (fn == "matrix" && n.size() >= 6)
+            xf = QTransform(n[0], n[1], n[2], n[3], n[4], n[5]) * xf;
+    }
+    return xf;
+}
+bool importSvg(Document &doc, Symbol &sym, const QString &path, QString *err,
+               QJsonObject *report) {
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) { if (err) *err = "cannot open " + path; return false; }
+    QXmlStreamReader xml(&f);
+    QVector<QTransform> stack{QTransform()};
+    QMap<QString, QPair<QString, QString>> gradients;
+    QString curGradient;
+    QStringList skipped;
+    int added = 0;
+    auto applyPaint = [](Node &n, const QMap<QString, QString> &a,
+                         const QMap<QString, QPair<QString, QString>> &grads) {
+        QString fill = a.value("fill", "#000000");
+        if (fill.startsWith("url(#")) {
+            QString id = fill.mid(5, fill.indexOf(')') - 5);
+            if (grads.contains(id)) { n.fill = grads[id].first; n.fill2 = grads[id].second; }
+            else n.fill = "#000000";
+        } else n.fill = fill;
+        n.shapeStroke = a.value("stroke", "none");
+        n.shapeStrokeW = a.value("stroke-width", "1").toDouble();
+        if (a.contains("data-tag")) n.semanticTag = a["data-tag"];
+        if (n.semanticTag != "none") n.exportMode = "data";
+    };
+    while (!xml.atEnd()) {
+        auto tok = xml.readNext();
+        if (tok == QXmlStreamReader::StartElement) {
+            QString el = xml.name().toString();
+            auto a = svgAttrs(xml.attributes());
+            QTransform xf = svgTransform(a.value("transform")) * stack.last();
+            if (el == "svg" || el == "g" || el == "defs") { stack.append(xf); continue; }
+            if (el == "linearGradient") { curGradient = a.value("id"); stack.append(xf); continue; }
+            if (el == "stop") {
+                QString color = a.value("stop-color", "#000000");
+                auto &g = gradients[curGradient];
+                if (g.first.isEmpty()) g.first = color; else g.second = color;
+                continue;
+            }
+            Node n;
+            n.id = newId();
+            n.name = a.value("data-name", a.value("id", el + QString::number(added + 1)));
+            bool ok = true;
+            if (el == "rect" || el == "circle" || el == "ellipse") {
+                n.type = "shape";
+                double x, y, w, h;
+                if (el == "rect") {
+                    x = a.value("x").toDouble(); y = a.value("y").toDouble();
+                    w = a.value("width").toDouble(); h = a.value("height").toDouble();
+                    double rx = a.value("rx").toDouble();
+                    n.shapeKind = rx > 0 ? "rounded" : "rect";
+                    n.cornerRadius = rx;
+                } else {
+                    double rx = el == "circle" ? a.value("r").toDouble()
+                                               : a.value("rx").toDouble();
+                    double ry = el == "circle" ? rx : a.value("ry").toDouble();
+                    x = a.value("cx").toDouble() - rx; y = a.value("cy").toDouble() - ry;
+                    w = rx * 2; h = ry * 2;
+                    n.shapeKind = "ellipse";
+                }
+                n.shapeW = w; n.shapeH = h;
+                QPointF tl = xf.map(QPointF(x, y));
+                n.x = tl.x(); n.y = tl.y();
+                n.scaleX = std::sqrt(xf.m11() * xf.m11() + xf.m12() * xf.m12());
+                n.scaleY = std::sqrt(xf.m21() * xf.m21() + xf.m22() * xf.m22());
+                n.rotation = std::atan2(xf.m12(), xf.m11()) * 180.0 / M_PI;
+                applyPaint(n, a, gradients);
+            } else if (el == "polygon" || el == "polyline" || el == "line") {
+                n.type = "shape";
+                n.shapeKind = el == "line" ? "polyline" : el;
+                QVector<double> nums = el == "line"
+                    ? QVector<double>{a.value("x1").toDouble(), a.value("y1").toDouble(),
+                                      a.value("x2").toDouble(), a.value("y2").toDouble()}
+                    : svgNumbers(a.value("points"));
+                for (int i = 0; i + 1 < nums.size(); i += 2)
+                    n.shapePoints.append(xf.map(QPointF(nums[i], nums[i + 1])));
+                applyPaint(n, a, gradients);
+                if (el != "polygon" && n.fill == "#000000" && !a.contains("fill"))
+                    n.fill = "none";
+            } else if (el == "path") {
+                n.type = "shape";
+                n.shapeKind = "path";
+                QString d = a.value("d");
+                QRegularExpression re("([MLHVCQZmlhvcqz])|(-?\\d*\\.?\\d+(?:[eE][-+]?\\d+)?)");
+                QVector<QPair<QString, double>> toks;
+                auto it = re.globalMatch(d);
+                while (it.hasNext()) {
+                    auto m = it.next();
+                    if (!m.captured(1).isEmpty()) toks.append({m.captured(1), 0});
+                    else toks.append({{}, m.captured(2).toDouble()});
+                }
+                QPointF cur(0, 0), start(0, 0);
+                QString cmd;
+                int i = 0;
+                auto num = [&]() { return i < toks.size() ? toks[i++].second : 0.0; };
+                bool closed = false;
+                while (i < toks.size()) {
+                    if (!toks[i].first.isEmpty()) { cmd = toks[i].first; i++; }
+                    if (cmd.isEmpty()) break;
+                    bool rel = cmd[0].isLower();
+                    QString c = cmd.toUpper();
+                    if (c == "Z") { closed = true; cur = start; cmd.clear(); continue; }
+                    if (c == "M" || c == "L") {
+                        double x = num(), y = num();
+                        QPointF pt = rel ? cur + QPointF(x, y) : QPointF(x, y);
+                        if (c == "M") { start = pt; if (n.shapePoints.isEmpty()) n.shapePoints.append(xf.map(pt)); }
+                        else n.shapePoints.append(xf.map(pt));
+                        cur = pt;
+                        if (c == "M") cmd = rel ? "l" : "L";
+                    } else if (c == "H") {
+                        double x = num();
+                        cur.setX(rel ? cur.x() + x : x);
+                        n.shapePoints.append(xf.map(cur));
+                    } else if (c == "V") {
+                        double y = num();
+                        cur.setY(rel ? cur.y() + y : y);
+                        n.shapePoints.append(xf.map(cur));
+                    } else if (c == "C") {
+                        QPointF c1(num(), num()), c2(num(), num()), pt(num(), num());
+                        if (rel) { c1 += cur; c2 += cur; pt += cur; }
+                        n.shapeCtrls.append(xf.map(c1));
+                        n.shapeCtrls.append(xf.map(c2));
+                        n.shapePoints.append(xf.map(pt));
+                        cur = pt;
+                    } else if (c == "Q") {
+                        QPointF q(num(), num()), pt(num(), num());
+                        if (rel) { q += cur; pt += cur; }
+                        n.shapeCtrls.append(xf.map(cur + (q - cur) * (2.0 / 3.0)));
+                        n.shapeCtrls.append(xf.map(pt + (q - pt) * (2.0 / 3.0)));
+                        n.shapePoints.append(xf.map(pt));
+                        cur = pt;
+                    } else break;
+                }
+                if (closed && n.shapeCtrls.isEmpty()) n.shapeKind = "polygon";
+                applyPaint(n, a, gradients);
+            } else if (el == "text") {
+                n.type = "text";
+                n.text = xml.readElementText();
+                n.fontFamily = a.value("font-family", "DejaVu Sans");
+                n.fontSize = a.value("font-size", "48").toDouble();
+                n.textColor = a.value("fill", "#1e1e1e");
+                QPointF pt = xf.map(QPointF(a.value("x").toDouble(),
+                                             a.value("y").toDouble()));
+                n.x = pt.x(); n.y = pt.y();
+                refreshTextLayout(doc, n);
+                // SVG y is baseline; shift so baseline lands there
+                QJsonObject lb = n.textLayout["bounds"].toObject();
+                double ascent = n.textLayout["ascent"].toDouble();
+                n.y -= lb["y"].toDouble() + ascent;
+                if (n.name.startsWith("text")) n.name = "text";
+            } else {
+                ok = false;
+                if (!skipped.contains(el)) skipped.append(el);
+                stack.append(xf);
+                continue;
+            }
+            if (ok) { sym.nodes.append(n); added++; }
+        } else if (tok == QXmlStreamReader::EndElement) {
+            if (stack.size() > 1) stack.removeLast();
+        }
+    }
+    if (xml.hasError() && added == 0) {
+        if (err) *err = "svg parse: " + xml.errorString();
+        return false;
+    }
+    if (report) *report = {{"added", added},
+                           {"skipped", QJsonArray::fromStringList(skipped)}};
+    return true;
+}
+
 
 // ---- workspace / session (QSettings, never in the .ppaint) ----
 QJsonObject Workspace::toJson() const {

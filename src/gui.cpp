@@ -49,6 +49,8 @@
 #include <QDrag>
 #include <QPixmap>
 #include <QJsonDocument>
+#include <QFontDatabase>
+#include <QPlainTextEdit>
 #include <cmath>
 
 using namespace pp;
@@ -117,6 +119,7 @@ static QMatrix4x4 matFromTransform(const QTransform &t) {
     QMatrix4x4 m;
     m.setRow(0, QVector4D(t.m11(), t.m21(), 0, t.dx()));
     m.setRow(1, QVector4D(t.m12(), t.m22(), 0, t.dy()));
+    m.setRow(3, QVector4D(t.m13(), t.m23(), 0, t.m33())); // perspective w
     return m;
 }
 // Apply filter chain on GPU, src texture -> returns texture id (one of fboTex[2]).
@@ -215,12 +218,15 @@ bool benchGpuFilter(const QImage &imgIn, const QVector<Filter> &filters,
 // edits update parent tabs live; dirty/undo belong to the document session.
 // Per-tab workspace (zoom/pan/tool/brush/colour/markers/variant/clip/folds)
 // persists in QSettings keyed by file+symbol, never in the .ppaint.
-enum Tool { TMove, TBrush, TEraser, TFill, TPicker, TMarker, TStamp };
+enum Tool { TMove, TBrush, TEraser, TFill, TPicker, TMarker, TStamp,
+            TText, TRect, TEllipse, TPoly };
 static QString toolName(Tool t) {
-    return QStringList{"move", "brush", "eraser", "fill", "picker", "marker", "stamp"}[t];
+    return QStringList{"move", "brush", "eraser", "fill", "picker", "marker", "stamp",
+                       "text", "rect", "ellipse", "poly"}[t];
 }
 static Tool toolFromName(const QString &n) {
-    int i = QStringList{"move", "brush", "eraser", "fill", "picker", "marker", "stamp"}.indexOf(n);
+    int i = QStringList{"move", "brush", "eraser", "fill", "picker", "marker", "stamp",
+                        "text", "rect", "ellipse", "poly"}.indexOf(n);
     return i < 0 ? TMove : Tool(i);
 }
 struct Session {
@@ -299,6 +305,8 @@ public:
     QListWidget *markerList = nullptr;
     QWidget *instanceBox = nullptr;
     QVBoxLayout *instanceLayout = nullptr;
+    QWidget *nodeBox = nullptr;
+    QVBoxLayout *nodeLayout = nullptr;
     QTimer *playTimer = nullptr;
     QString pendingPlaceSymbolId;
     QHash<QString, QPixmap> thumbCache;
@@ -335,8 +343,8 @@ public:
     QTransform selectedParentXf() {
         QTransform xf;
         auto path = findNodePath(*viewSym(), selected);
-        for (int i = 0; i + 1 < path.size(); i++) xf = xf * path[i]->transform();
-        return xf;
+        for (int i = int(path.size()) - 2; i >= 0; i--) xf = xf * path[i]->transform();
+        return xf; // Qt: left applied first (inner parent, then outer)
     }
     void snapshot() {
         session().undoStack.append(doc().manifest());
@@ -388,6 +396,7 @@ public:
     void wsChanged() { syncWsFromUi(); wsTimer->start(); }
     void refreshAll();
     void refreshLayers();
+    bool hasVectorish();
     void refreshFilters();
     void refreshCombos();
     void setStatus(const QString &s) { statusBar()->showMessage(s); }
@@ -404,6 +413,9 @@ public:
     void ungroupSelected();
     void refreshLibrary();
     void refreshInstanceProps();
+    void refreshNodeProps();
+    void editTextDialog();
+    void relinkFontDialog();
     void refreshMarkers();
     QString librarySymbolId();
     void convertSelectedToSymbol();
@@ -443,6 +455,11 @@ public:
     QPointF lastPos, dragStart;
     bool dragging = false, panning = false, painting = false;
     bool markerDragging = false, stampPainting = false;
+    bool shapeDragging = false;
+    QPointF shapeStartCanvas;
+    QVector<QPointF> polyPoints; // in-progress polygon, canvas coords
+    int dragCorner = -1; // perspective corner index
+    int dragPoint = -1; // shape point index
     QPointF markerStartCanvas;
     QString dragMarkerNodeId;
     int dragMarkerIndex = -1;
@@ -473,9 +490,11 @@ public:
     }
     void refreshItems() {
         items.clear(); markers.clear();
+        // text/shape/perspective rasterize at zoom scale: crisp, not baked
+        double imgScale = win->hasVectorish() ? qBound(0.5, zoom, 3.0) : 1.0;
         if (Symbol *s = win->viewSym())
             collectItems(win->doc(), *s, QTransform(), 1.0, win->tab().ws.variantChoices,
-                         frameForView(), 0, items, &markers);
+                         frameForView(), 0, items, &markers, imgScale);
         update();
     }
     void updateItemFilters(const QString &name, const QVector<Filter> &fs) {
@@ -571,7 +590,7 @@ protected:
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, tex);
             plain.setUniformValue("uTex", 0);
-            plain.setUniformValue("uOpacity", float(it.opacity));
+            plain.setUniformValue("uOpacity", float(it.opacity * (it.dataOnly ? 0.45 : 1.0)));
             glEnable(GL_BLEND);
             setBlend(it.blend);
             quad.draw(0, 0, it.img.width(), it.img.height());
@@ -598,7 +617,7 @@ protected:
         if (Node *sn = win->selectedNode();
             sn && sn->type == "stamp" && (win->tool == TStamp)) {
             p.setPen(QPen(QColor(120, 220, 120, 140), 1, Qt::DotLine));
-            QTransform xf = win->selectedParentXf() * sn->transform();
+            QTransform xf = sn->transform() * win->selectedParentXf();
             for (int gx = 0; gx <= win->viewW(); gx += qMax(1, int(sn->gridW))) {
                 QPointF a = pan + xf.map(QPointF(gx, 0)) * zoom;
                 QPointF b = pan + xf.map(QPointF(gx, win->viewH())) * zoom;
@@ -616,18 +635,45 @@ protected:
             p.drawRect(QRectF(pan + markerStartCanvas * zoom,
                               pan + toCanvas(mapFromGlobal(QCursor::pos())) * zoom));
         }
+        if (!polyPoints.isEmpty()) {
+            p.setPen(QPen(QColor(80, 220, 255), 1.5));
+            p.setBrush(QColor(80, 220, 255));
+            QPolygonF poly;
+            for (auto &pt : polyPoints) poly.append(pan + pt * zoom);
+            p.drawPolyline(poly);
+            for (auto &pt : poly) p.drawEllipse(pt, 3, 3);
+        }
+        if (shapeDragging) {
+            p.setPen(QPen(QColor(80, 220, 255), 1.5, Qt::DashLine));
+            p.setBrush(Qt::NoBrush);
+            QRectF r(pan + shapeStartCanvas * zoom,
+                     pan + toCanvas(mapFromGlobal(QCursor::pos())) * zoom);
+            if (win->tool == TEllipse) p.drawEllipse(r.normalized());
+            else p.drawRect(r.normalized());
+        }
         if (Node *n = win->selectedNode()) {
-            QSize sz;
-            if (n->type == "raster") sz = {n->contentW, n->contentH};
-            else if (n->type == "instance" || n->type == "stamp") {
-                if (Symbol *t = win->doc().symbol(n->symbolId)) sz = {t->w, t->h};
-            }
-            if (sz.width() > 0) {
-                QTransform xf = view * win->selectedParentXf() * n->transform();
-                QPolygonF poly = xf.map(QPolygonF(QRectF(0, 0, sz.width(), sz.height())));
+            QRectF bounds = nodeLocalBounds(win->doc(), *n);
+            if (bounds.width() > 0 && n->type != "marker") {
+                QTransform xf = n->transform() * win->selectedParentXf() * view;
+                QVector<QPointF> corners = n->hasPersp && n->perspCorners.size() == 4
+                    ? n->perspCorners
+                    : QVector<QPointF>{bounds.topLeft(), bounds.topRight(),
+                                       bounds.bottomRight(), bounds.bottomLeft()};
+                QPolygonF poly;
+                for (auto &c : corners) poly.append(xf.map(c));
                 p.setPen(QPen(QColor(80, 200, 255), 1.5, Qt::DashLine));
                 p.setBrush(Qt::NoBrush);
                 p.drawPolygon(poly);
+                if (n->hasPersp) {
+                    p.setPen(QPen(QColor(255, 180, 60), 1.5));
+                    p.setBrush(QColor(255, 180, 60));
+                    for (auto &pt : poly) p.drawEllipse(pt, 4, 4);
+                }
+                if (n->type == "shape" && !n->shapePoints.isEmpty()) {
+                    p.setPen(QPen(QColor(120, 255, 160), 1.5));
+                    p.setBrush(QColor(120, 255, 160));
+                    for (auto &pt : n->shapePoints) p.drawEllipse(xf.map(pt), 3.5, 3.5);
+                }
             }
         }
         p.end();
@@ -657,27 +703,40 @@ protected:
         pan = e->position() - c * zoom;
         win->tab().ws.fitted = true;
         win->wsChanged();
-        update();
+        if (win->hasVectorish()) refreshItems();
+        else update();
     }
     Node *pickDeep(QVector<Node> &nodes, const QTransform &parentXf, QPointF pos,
                    QTransform &outParentXf) {
         for (int i = nodes.size() - 1; i >= 0; i--) {
             Node &n = nodes[i];
             if (!n.visible) continue;
-            QTransform xf = parentXf * n.transform();
-            if (n.type == "group") {
+            QTransform xf = n.transform() * parentXf;
+            if (n.type == "group" && !n.hasPersp) {
                 if (Node *hit = pickDeep(n.children, xf, pos, outParentXf)) return hit;
                 continue;
             }
-            bool ok = false;
-            QPointF local = xf.inverted(&ok).map(pos);
-            if (!ok || local.x() < 0 || local.y() < 0) continue;
-            bool hit = false;
-            if (n.type == "raster") hit = local.x() < n.contentW && local.y() < n.contentH;
-            else if (n.type == "instance" || n.type == "stamp") {
-                Symbol *t = win->doc().symbol(n.symbolId);
-                hit = t && local.x() < t->w && local.y() < t->h;
+            QRectF bounds = nodeLocalBounds(win->doc(), n);
+            QTransform hitXf = xf;
+            if (n.hasPersp && n.perspCorners.size() == 4) {
+                QPolygonF src({bounds.topLeft(), bounds.topRight(),
+                               bounds.bottomRight(), bounds.bottomLeft()});
+                QTransform hom;
+                if (QTransform::quadToQuad(src, QPolygonF(n.perspCorners), hom))
+                    hitXf = hom * xf;
             }
+            bool ok = false;
+            QPointF local = hitXf.inverted(&ok).map(pos);
+            if (!ok) continue;
+            bool hit = bounds.contains(local);
+            if (n.type == "shape" && n.shapeKind == "polygon" &&
+                n.shapePoints.size() >= 3)
+                hit = QPolygonF(n.shapePoints).containsPoint(local, Qt::OddEvenFill) ||
+                      (bounds.adjusted(-4, -4, 4, 4).contains(local) &&
+                      [&] { for (auto &pt : n.shapePoints)
+                                if (QLineF(pt, local).length() < 8 / qMax(0.05, zoom))
+                                    return true;
+                            return false; }());
             if (hit) { outParentXf = parentXf; return &n; }
         }
         return nullptr;
@@ -697,14 +756,34 @@ protected:
         win->refreshLayers();
         win->refreshFilters();
         win->refreshCombos();
+        win->refreshInstanceProps();
+        win->refreshNodeProps();
         update();
     }
+public:
+    void finishPoly() {
+        if (polyPoints.size() < 3) { polyPoints.clear(); update(); return; }
+        win->snapshot();
+        Node n; n.id = newId(); n.type = "shape"; n.shapeKind = "polygon";
+        n.name = "polygon";
+        n.shapePoints = polyPoints;
+        n.fill = win->color.name(QColor::HexArgb);
+        n.shapeStroke = "#1e1e1e"; n.shapeStrokeW = 2;
+        win->viewSym()->nodes.append(n);
+        win->selected = n.id;
+        polyPoints.clear();
+        win->wsChanged();
+        win->refreshAll();
+    }
+protected:
     void mouseDoubleClickEvent(QMouseEvent *e) override {
+        if (win->tool == TPoly) { finishPoly(); return; }
         Node *n = pickNode(toCanvas(e->position()));
         if (!n) return;
         selectNode(n);
         if ((n->type == "instance" || n->type == "stamp") && !n->symbolId.isEmpty())
             win->openSymbolTab(n->symbolId);
+        else if (n->type == "text") win->editTextDialog();
     }
     Node *markerHolder(bool create) {
         Symbol *sym = win->viewSym();
@@ -722,7 +801,7 @@ protected:
         std::function<Marker *(QVector<Node> &, const QTransform &)> walk =
             [&](QVector<Node> &nodes, const QTransform &parent) -> Marker * {
             for (auto &n : nodes) {
-                QTransform xf = parent * n.transform();
+                QTransform xf = n.transform() * parent;
                 if (n.type == "marker") {
                     bool ok = false;
                     QPointF local = xf.inverted(&ok).map(c);
@@ -750,7 +829,7 @@ protected:
             return;
         }
         bool ok = false;
-        QPointF local = (win->selectedParentXf() * n->transform()).inverted(&ok).map(c);
+        QPointF local = (n->transform() * win->selectedParentXf()).inverted(&ok).map(c);
         if (!ok) return;
         int cx = int(std::floor(local.x() / qMax(1.0, n->gridW)));
         int cy = int(std::floor(local.y() / qMax(1.0, n->gridH)));
@@ -764,6 +843,10 @@ protected:
         dragStart = e->position();
         QPointF c = toCanvas(e->position());
         if (e->button() == Qt::MiddleButton) { panning = true; return; }
+        if (e->button() == Qt::RightButton && win->tool == TPoly) {
+            finishPoly();
+            return;
+        }
         if (e->button() == Qt::RightButton && win->tool == TStamp) {
             win->snapshot();
             stampAt(c, true);
@@ -790,6 +873,55 @@ protected:
             }
             win->refreshAll();
             return;
+        }
+        if (win->tool == TText) {
+            win->snapshot();
+            Node n; n.id = newId(); n.type = "text"; n.name = "text";
+            n.text = "Text"; n.x = c.x(); n.y = c.y();
+            n.fontSize = 48; n.textColor = win->color.name(QColor::HexArgb);
+            refreshTextLayout(win->doc(), n);
+            win->viewSym()->nodes.append(n);
+            win->selected = n.id;
+            win->wsChanged();
+            win->refreshAll();
+            win->editTextDialog();
+            return;
+        }
+        if (win->tool == TRect || win->tool == TEllipse) {
+            shapeDragging = true;
+            shapeStartCanvas = c;
+            return;
+        }
+        if (win->tool == TPoly) {
+            polyPoints.append(c);
+            update();
+            win->setStatus("polygon: click points, Enter/double-click closes, Esc cancels");
+            return;
+        }
+        if (win->tool == TMove) {
+            if (Node *sel = win->selectedNode()) {
+                QTransform xf = sel->transform() * win->selectedParentXf();
+                auto nearScreen = [&](QPointF local) {
+                    QPointF screen = pan + xf.map(local) * zoom;
+                    return QLineF(screen, e->position()).length() < 10;
+                };
+                if (sel->hasPersp) {
+                    for (int i = 0; i < sel->perspCorners.size(); i++)
+                        if (nearScreen(sel->perspCorners[i])) {
+                            win->snapshot();
+                            dragCorner = i;
+                            return;
+                        }
+                }
+                if (sel->type == "shape") {
+                    for (int i = 0; i < sel->shapePoints.size(); i++)
+                        if (nearScreen(sel->shapePoints[i])) {
+                            win->snapshot();
+                            dragPoint = i;
+                            return;
+                        }
+                }
+            }
         }
         if (win->tool == TMarker) {
             QString nid; int midx = -1;
@@ -853,7 +985,7 @@ protected:
         }
     }
     QPointF toNodeLocal(Node *n, QPointF canvasPos, bool *ok) {
-        QTransform xf = win->selectedParentXf() * n->transform();
+        QTransform xf = n->transform() * win->selectedParentXf();
         return xf.inverted(ok).map(canvasPos);
     }
     void paintAt(QPointF canvasPos) {
@@ -899,6 +1031,22 @@ protected:
         }
         if (markerDragging) { update(); return; }
         if (painting) { paintAt(toCanvas(e->position())); return; }
+        if (shapeDragging) { update(); return; }
+        if (dragCorner >= 0 || dragPoint >= 0) {
+            Node *n = win->selectedNode();
+            if (!n) return;
+            bool ok = false;
+            QTransform xf = n->transform() * win->selectedParentXf();
+            QPointF local = xf.inverted(&ok).map(toCanvas(e->position()));
+            if (!ok) return;
+            if (dragCorner >= 0 && dragCorner < n->perspCorners.size())
+                n->perspCorners[dragCorner] = local;
+            if (dragPoint >= 0 && dragPoint < n->shapePoints.size())
+                n->shapePoints[dragPoint] = local;
+            win->touch();
+            refreshItems();
+            return;
+        }
         if (dragging) {
             Node *n = win->selectedNode();
             if (!n) return;
@@ -919,6 +1067,25 @@ protected:
         }
     }
     void mouseReleaseEvent(QMouseEvent *e) override {
+        if (shapeDragging) {
+            shapeDragging = false;
+            QRectF r = QRectF(shapeStartCanvas, toCanvas(e->position())).normalized();
+            if (r.width() > 2 && r.height() > 2) {
+                win->snapshot();
+                Node n; n.id = newId(); n.type = "shape";
+                n.shapeKind = win->tool == TEllipse ? "ellipse" : "rect";
+                n.name = n.shapeKind;
+                n.x = r.x(); n.y = r.y(); n.shapeW = r.width(); n.shapeH = r.height();
+                n.fill = win->color.name(QColor::HexArgb);
+                n.shapeStroke = "#1e1e1e"; n.shapeStrokeW = 2;
+                win->viewSym()->nodes.append(n);
+                win->selected = n.id;
+                win->wsChanged();
+                win->refreshAll();
+            } else update();
+            return;
+        }
+        dragCorner = dragPoint = -1;
         if (markerDragging && dragMarkerIndex < 0) {
             QPointF c = toCanvas(e->position());
             QRectF r = QRectF(markerStartCanvas, c).normalized();
@@ -1222,8 +1389,18 @@ void MainWin::keyPressEvent(QKeyEvent *e) {
     case Qt::Key_F8: convertSelectedToSymbol(); break;
     case Qt::Key_M: setTool(TMarker); break;
     case Qt::Key_S: setTool(TStamp); break;
+    case Qt::Key_T: setTool(TText); break;
+    case Qt::Key_R: setTool(TRect); break;
+    case Qt::Key_O: setTool(TEllipse); break;
+    case Qt::Key_P: setTool(TPoly); break;
+    case Qt::Key_Return:
+    case Qt::Key_Enter:
+        if (tool == TPoly) canvas->finishPoly();
+        break;
     case Qt::Key_Escape:
         pendingPlaceSymbolId.clear();
+        canvas->polyPoints.clear();
+        canvas->update();
         if (playTimer->isActive()) playToggle();
         setStatus("");
         break;
@@ -1260,7 +1437,7 @@ void MainWin::ungroupSelected() {
     bool wasDirty = session().dirty;
     snapshot();
     QString err;
-    if (!ungroupNode(*viewSym(), n->id, &err)) {
+    if (!ungroupNode(*viewSym(), n->id, &err, &doc())) {
         session().undoStack.removeLast();
         session().dirty = wasDirty;
         refreshTabLabels();
@@ -1489,6 +1666,330 @@ void MainWin::refreshInstanceProps() {
         row->addWidget(breakBtn);
     }
     instanceLayout->addLayout(row);
+}
+bool MainWin::hasVectorish() {
+    for (auto &sym : doc().symbols) {
+        std::function<bool(const QVector<Node> &)> walk =
+            [&](const QVector<Node> &ns) {
+                for (auto &n : ns) {
+                    if (n.type == "text" || n.type == "shape" || n.hasPersp)
+                        return true;
+                    if (walk(n.children)) return true;
+                }
+                return false;
+            };
+        if (walk(sym.nodes)) return true;
+    }
+    return false;
+}
+void MainWin::editTextDialog() {
+    Node *n = selectedNode();
+    if (!n || n->type != "text") return;
+    QDialog dlg(this);
+    dlg.setWindowTitle("Text");
+    auto *v = new QVBoxLayout(&dlg);
+    auto *edit = new QPlainTextEdit(n->text, &dlg);
+    v->addWidget(edit);
+    auto *row = new QHBoxLayout();
+    auto *ok = new QPushButton("OK", &dlg);
+    auto *cancel = new QPushButton("Cancel", &dlg);
+    row->addWidget(ok); row->addWidget(cancel);
+    v->addLayout(row);
+    connect(ok, &QPushButton::clicked, &dlg, &QDialog::accept);
+    connect(cancel, &QPushButton::clicked, &dlg, &QDialog::reject);
+    if (dlg.exec() != QDialog::Accepted) return;
+    snapshot();
+    if (Node *node = selectedNode(); node && node->type == "text") {
+        node->text = edit->toPlainText();
+        refreshTextLayout(doc(), *node);
+    }
+    refreshAll();
+}
+void MainWin::relinkFontDialog() {
+    Node *n = selectedNode();
+    if (!n || n->type != "text") return;
+    QString f = QFileDialog::getOpenFileName(
+        this, "Link font (referenced, not packed)", {},
+        "Fonts (*.ttf *.otf *.ttc *.woff *.woff2);;All (*)");
+    if (f.isEmpty()) return;
+    snapshot();
+    n = selectedNode();
+    n->fontHash = fileSha256(f);
+    if (!session().path.isEmpty()) {
+        QString rel = QFileInfo(session().path).absoluteDir().relativeFilePath(
+            QFileInfo(f).absoluteFilePath());
+        n->fontPath = rel.startsWith("../..") ? f : rel;
+    } else n->fontPath = f;
+    refreshTextLayout(doc(), *n);
+    refreshAll();
+}
+void MainWin::refreshNodeProps() {
+    if (!nodeBox || !nodeLayout) return;
+    QLayoutItem *child;
+    while ((child = nodeLayout->takeAt(0)) != nullptr) {
+        if (child->widget()) {
+            child->widget()->hide();
+            child->widget()->setParent(nullptr);
+            child->widget()->deleteLater();
+        }
+        if (child->layout()) {
+            QLayoutItem *sub;
+            while ((sub = child->layout()->takeAt(0)) != nullptr) {
+                if (sub->widget()) {
+                    sub->widget()->hide();
+                    sub->widget()->setParent(nullptr);
+                    sub->widget()->deleteLater();
+                }
+                delete sub;
+            }
+        }
+        delete child;
+    }
+    Node *n = selectedNode();
+    bool show = n && (n->type == "text" || n->type == "shape" ||
+                      (n->type != "marker" && n->type != "stamp"));
+    nodeBox->setVisible(show);
+    if (!show) return;
+    QString nid = n->id;
+    auto node = [this, nid]() { return findNode(*viewSym(), nid); };
+    auto colorBtn = [&](const QString &label, const QString &cur,
+                        std::function<void(Node *, const QString &)> apply) {
+        auto *b = new QPushButton(label, nodeBox);
+        QColor c(cur);
+        if (c.isValid())
+            b->setStyleSheet(QString("background:%1;color:%2")
+                                 .arg(c.name(), c.lightness() < 128 ? "#fff" : "#000"));
+        connect(b, &QPushButton::clicked, this, [this, node, apply, cur]() {
+            QColor c = QColorDialog::getColor(QColor(cur), this, "Colour",
+                                              QColorDialog::ShowAlphaChannel);
+            if (!c.isValid()) return;
+            snapshot();
+            if (Node *nd = node()) apply(nd, c.name(QColor::HexArgb));
+            refreshAll();
+        });
+        return b;
+    };
+    if (n->type == "text") {
+        auto *edit = new QLineEdit(n->text, nodeBox);
+        edit->setToolTip("Text (double-click canvas for multiline)");
+        connect(edit, &QLineEdit::editingFinished, this, [this, node, edit]() {
+            if (Node *nd = node(); nd && nd->text != edit->text()) {
+                snapshot();
+                nd = node();
+                nd->text = edit->text();
+                refreshTextLayout(doc(), *nd);
+                refreshAll();
+            }
+        });
+        nodeLayout->addWidget(edit);
+        auto *famRow = new QHBoxLayout();
+        auto *fam = new QComboBox(nodeBox);
+        fam->setEditable(true);
+        fam->addItems(QFontDatabase::families());
+        fam->setCurrentText(n->fontFamily);
+        fam->setToolTip("Font family (referenced, not packed)");
+        connect(fam, &QComboBox::currentTextChanged, this, [this, node](const QString &t) {
+            if (Node *nd = node(); nd && nd->fontFamily != t) {
+                snapshot();
+                nd = node();
+                nd->fontFamily = t;
+                refreshTextLayout(doc(), *nd);
+                touch();
+                canvas->refreshItems();
+                refreshNodeProps();
+            }
+        });
+        famRow->addWidget(fam, 1);
+        auto *style = new QComboBox(nodeBox);
+        style->addItems({"Regular", "Bold", "Italic", "Bold Italic"});
+        style->setCurrentText(n->fontStyle);
+        connect(style, &QComboBox::currentTextChanged, this, [this, node](const QString &t) {
+            if (Node *nd = node(); nd && nd->fontStyle != t) {
+                snapshot();
+                nd = node();
+                nd->fontStyle = t;
+                refreshTextLayout(doc(), *nd);
+                refreshAll();
+            }
+        });
+        famRow->addWidget(style);
+        nodeLayout->addLayout(famRow);
+        auto *row = new QHBoxLayout();
+        auto *size = new QSpinBox(nodeBox);
+        size->setRange(4, 1024); size->setValue(int(n->fontSize));
+        size->setToolTip("Font size px");
+        size->setKeyboardTracking(false);
+        connect(size, &QSpinBox::valueChanged, this, [this, node](int v) {
+            if (Node *nd = node(); nd && int(nd->fontSize) != v) {
+                snapshot();
+                nd = node();
+                nd->fontSize = v;
+                refreshTextLayout(doc(), *nd);
+                touch();
+                canvas->refreshItems();
+            }
+        });
+        row->addWidget(size);
+        auto *align = new QComboBox(nodeBox);
+        align->addItems({"left", "center", "right"});
+        align->setCurrentText(n->align);
+        connect(align, &QComboBox::currentTextChanged, this, [this, node](const QString &t) {
+            if (Node *nd = node()) {
+                snapshot(); nd = node(); nd->align = t;
+                refreshTextLayout(doc(), *nd); refreshAll();
+            }
+        });
+        row->addWidget(align);
+        auto *anchor = new QComboBox(nodeBox);
+        anchor->addItems({"tl", "tc", "tr", "ml", "mc", "mr", "bl", "bc", "br"});
+        anchor->setCurrentText(n->anchor);
+        anchor->setToolTip("Anchor point");
+        connect(anchor, &QComboBox::currentTextChanged, this, [this, node](const QString &t) {
+            if (Node *nd = node()) {
+                snapshot(); nd = node(); nd->anchor = t;
+                refreshTextLayout(doc(), *nd); refreshAll();
+            }
+        });
+        row->addWidget(anchor);
+        row->addWidget(colorBtn("Colour", n->textColor,
+                                [](Node *nd, const QString &c) { nd->textColor = c; }));
+        nodeLayout->addLayout(row);
+        auto *row2 = new QHBoxLayout();
+        auto *boxW = new QSpinBox(nodeBox);
+        boxW->setRange(0, 8192); boxW->setValue(int(n->boxW));
+        boxW->setToolTip("Wrap box width (0 = no wrap)");
+        boxW->setKeyboardTracking(false);
+        connect(boxW, &QSpinBox::valueChanged, this, [this, node](int v) {
+            if (Node *nd = node()) {
+                snapshot(); nd = node(); nd->boxW = v;
+                refreshTextLayout(doc(), *nd); touch(); canvas->refreshItems();
+            }
+        });
+        row2->addWidget(new QLabel("Box", nodeBox));
+        row2->addWidget(boxW);
+        auto *stroke = new QSpinBox(nodeBox);
+        stroke->setRange(0, 64); stroke->setValue(int(n->textStrokeW));
+        stroke->setToolTip("Text stroke width");
+        stroke->setKeyboardTracking(false);
+        connect(stroke, &QSpinBox::valueChanged, this, [this, node](int v) {
+            if (Node *nd = node()) {
+                snapshot(); nd = node(); nd->textStrokeW = v;
+                touch(); canvas->refreshItems();
+            }
+        });
+        row2->addWidget(new QLabel("Stroke", nodeBox));
+        row2->addWidget(stroke);
+        nodeLayout->addLayout(row2);
+        FontResolution fr = resolveFont(doc(), *n);
+        auto *status = new QLabel(
+            fr.missing ? QString("font missing: %1 → %2 (%3)")
+                             .arg(n->fontFamily, fr.familyUsed, fr.status)
+                       : QString("font: %1 (%2)").arg(fr.familyUsed, fr.status),
+            nodeBox);
+        status->setWordWrap(true);
+        if (fr.missing) status->setStyleSheet("color:#e8a33d");
+        nodeLayout->addWidget(status);
+        auto *linkBtn = new QPushButton("Link font…", nodeBox);
+        linkBtn->setToolTip("Reference a font file by path; never packed into the .ppaint");
+        connect(linkBtn, &QPushButton::clicked, this, [this]() { relinkFontDialog(); });
+        nodeLayout->addWidget(linkBtn);
+    }
+    if (n->type == "shape") {
+        auto *row = new QHBoxLayout();
+        auto *kind = new QComboBox(nodeBox);
+        kind->addItems({"rect", "rounded", "ellipse", "polygon", "polyline", "path"});
+        kind->setCurrentText(n->shapeKind);
+        connect(kind, &QComboBox::currentTextChanged, this, [this, node](const QString &t) {
+            if (Node *nd = node()) { snapshot(); nd = node(); nd->shapeKind = t; refreshAll(); }
+        });
+        row->addWidget(kind);
+        auto *tag = new QComboBox(nodeBox);
+        tag->setEditable(true);
+        tag->addItems({"none", "hitbox", "spawn", "placement", "trigger", "collision"});
+        tag->setCurrentText(n->semanticTag);
+        tag->setToolTip("Semantic tag; tagged areas export as data");
+        connect(tag, &QComboBox::currentTextChanged, this, [this, node](const QString &t) {
+            if (Node *nd = node(); nd && nd->semanticTag != t) {
+                snapshot(); nd = node(); nd->semanticTag = t;
+                if (t != "none" && nd->exportMode == "inherit") nd->exportMode = "data";
+                refreshAll();
+            }
+        });
+        row->addWidget(tag);
+        nodeLayout->addLayout(row);
+        auto *row2 = new QHBoxLayout();
+        row2->addWidget(colorBtn("Fill", n->fill == "none" ? "#3a7bd5" : n->fill,
+                                 [](Node *nd, const QString &c) { nd->fill = c; }));
+        row2->addWidget(colorBtn("Fill2", n->fill2.isEmpty() ? "#ffffff" : n->fill2,
+                                 [](Node *nd, const QString &c) { nd->fill2 = c; }));
+        row2->addWidget(colorBtn("Stroke", n->shapeStroke == "none" ? "#1e1e1e" : n->shapeStroke,
+                                 [](Node *nd, const QString &c) { nd->shapeStroke = c; }));
+        auto *sw = new QSpinBox(nodeBox);
+        sw->setRange(0, 128); sw->setValue(int(n->shapeStrokeW));
+        sw->setToolTip("Stroke width");
+        sw->setKeyboardTracking(false);
+        connect(sw, &QSpinBox::valueChanged, this, [this, node](int v) {
+            if (Node *nd = node()) {
+                snapshot(); nd = node(); nd->shapeStrokeW = v;
+                touch(); canvas->refreshItems();
+            }
+        });
+        row2->addWidget(sw);
+        nodeLayout->addLayout(row2);
+    }
+    // perspective (any visual node): tilt spins + drag orange corners
+    {
+        auto *row = new QHBoxLayout();
+        row->addWidget(new QLabel("Persp", nodeBox));
+        auto tiltSpin = [&](const QString &tip, double val, int axis) {
+            auto *spin = new QSpinBox(nodeBox);
+            spin->setRange(-80, 80);
+            spin->setValue(int(val));
+            spin->setToolTip(tip);
+            spin->setKeyboardTracking(false);
+            connect(spin, &QSpinBox::valueChanged, this, [this, node, axis](int v) {
+                Node *nd = node();
+                if (!nd) return;
+                snapshot();
+                nd = node();
+                double tx = axis == 0 ? v : nd->tiltX;
+                double ty = axis == 1 ? v : nd->tiltY;
+                QString e;
+                if (tx == 0 && ty == 0 && !nd->hasPersp) { /* stay flat */ }
+                else setPerspective(doc(), *nd, tx, ty, nd->perspDist, &e);
+                touch();
+                canvas->refreshItems();
+            });
+            return spin;
+        };
+        row->addWidget(tiltSpin("Tilt X degrees", n->tiltX, 0));
+        row->addWidget(tiltSpin("Tilt Y degrees", n->tiltY, 1));
+        auto *dist = new QSpinBox(nodeBox);
+        dist->setRange(100, 8000);
+        dist->setValue(int(n->perspDist));
+        dist->setToolTip("Perspective distance");
+        dist->setKeyboardTracking(false);
+        connect(dist, &QSpinBox::valueChanged, this, [this, node](int v) {
+            Node *nd = node();
+            if (!nd || !nd->hasPersp) return;
+            snapshot();
+            nd = node();
+            QString e;
+            setPerspective(doc(), *nd, nd->tiltX, nd->tiltY, v, &e);
+            touch();
+            canvas->refreshItems();
+        });
+        row->addWidget(dist);
+        auto *reset = new QPushButton("Reset", nodeBox);
+        reset->setToolTip("Clear perspective. Drag orange corners on canvas to warp directly");
+        connect(reset, &QPushButton::clicked, this, [this, node]() {
+            if (Node *nd = node(); nd && nd->hasPersp) {
+                snapshot(); nd = node(); clearPerspective(*nd); refreshAll();
+            }
+        });
+        row->addWidget(reset);
+        nodeLayout->addLayout(row);
+    }
 }
 void MainWin::convertSelectedToSymbol() {
     QStringList ids;
@@ -1797,6 +2298,7 @@ void MainWin::refreshAll() {
     refreshCombos();
     refreshLibrary();
     refreshInstanceProps();
+    refreshNodeProps();
     refreshMarkers();
     refreshTabLabels();
     if (canvas) canvas->refreshItems();
@@ -1971,6 +2473,24 @@ int runGui(const GuiOptions &opts) {
         toolRow->addWidget(b);
     }
     sv->addLayout(toolRow);
+    auto *toolRow2 = new QHBoxLayout();
+    for (auto tb : QVector<ToolBtn>{{"Text", TText, "T click place text"},
+                                    {"Rect", TRect, "R drag rectangle"},
+                                    {"Ellipse", TEllipse, "O drag ellipse"},
+                                    {"Poly", TPoly, "P click points, Enter closes"}}) {
+        auto *b = new QPushButton(tb.label, side);
+        b->setToolTip(tb.tip);
+        b->setCheckable(true);
+        b->setProperty("tool", int(tb.tool));
+        win.toolBtns.append(b);
+        QObject::connect(b, &QPushButton::clicked, &win, [&win, tb]() {
+            win.tool = tb.tool;
+            for (auto *btn : win.toolBtns) btn->setChecked(btn->property("tool").toInt() == win.tool);
+            win.wsChanged();
+        });
+        toolRow2->addWidget(b);
+    }
+    sv->addLayout(toolRow2);
     auto *colorRow = new QHBoxLayout();
     win.colorBtn = new QPushButton("Colour", side);
     QObject::connect(win.colorBtn, &QPushButton::clicked, &win, [&win]() {
@@ -2186,6 +2706,11 @@ int runGui(const GuiOptions &opts) {
     win.instanceLayout->setContentsMargins(0, 0, 0, 0);
     win.instanceLayout->setSpacing(4);
     sv->addWidget(win.instanceBox);
+    win.nodeBox = new QWidget(side);
+    win.nodeLayout = new QVBoxLayout(win.nodeBox);
+    win.nodeLayout->setContentsMargins(0, 0, 0, 0);
+    win.nodeLayout->setSpacing(4);
+    sv->addWidget(win.nodeBox);
     auto *varBtns = new QHBoxLayout();
     auto varBtn = [&](const QString &label, const QString &tip, auto fn) {
         auto *b = new QPushButton(label, side);
@@ -2289,6 +2814,8 @@ int runGui(const GuiOptions &opts) {
                          win.refreshLayers();
                          win.refreshFilters();
                          win.refreshCombos();
+                         win.refreshInstanceProps();
+                         win.refreshNodeProps();
                          win.canvas->update();
                      });
     QObject::connect(win.layerList, &QListWidget::itemDoubleClicked, &win,
@@ -2297,7 +2824,10 @@ int runGui(const GuiOptions &opts) {
                          if (!n) return;
                          if ((n->type == "instance" || n->type == "stamp") && !n->symbolId.isEmpty())
                              win.openSymbolTab(n->symbolId);
-                         else if (n->type == "group") {
+                         else if (n->type == "text") {
+                             win.selected = n->id;
+                             win.editTextDialog();
+                         } else if (n->type == "group") {
                              QStringList &folded = win.tab().ws.folded;
                              if (folded.contains(n->id)) folded.removeAll(n->id);
                              else folded.append(n->id);
@@ -2361,6 +2891,16 @@ int runGui(const GuiOptions &opts) {
                                     win.refreshAll();
                                 });
                         }
+                        if (n && n->type == "text") {
+                            menu.addAction("Edit text…", &win, [&win]() { win.editTextDialog(); });
+                            menu.addAction("Link font…", &win, [&win]() { win.relinkFontDialog(); });
+                        }
+                        if (n && n->hasPersp)
+                            menu.addAction("Reset perspective", &win, [&win]() {
+                                win.snapshot();
+                                if (Node *sel = win.selectedNode()) clearPerspective(*sel);
+                                win.refreshAll();
+                            });
                         menu.addAction("Convert to Symbol (F8)", &win,
                                        [&win]() { win.convertSelectedToSymbol(); });
                         if (n && n->type == "instance") {
@@ -2507,6 +3047,29 @@ int runGui(const GuiOptions &opts) {
         QString e;
         if (!exportSeparate(win.doc(), dir, &e)) QMessageBox::warning(&win, "photon-paint", e);
         else win.setStatus("exported layers to " + dir);
+    });
+    fileMenu->addAction("Import SVG…", &win, [&win]() {
+        QString f = QFileDialog::getOpenFileName(&win, "Import SVG shapes", {}, "SVG (*.svg)");
+        if (f.isEmpty()) return;
+        win.snapshot();
+        QString e; QJsonObject report;
+        if (!importSvg(win.doc(), *win.viewSym(), f, &e, &report)) {
+            win.session().undoStack.removeLast();
+            QMessageBox::warning(&win, "photon-paint", e);
+            return;
+        }
+        win.refreshAll();
+        QStringList skipped;
+        for (auto v : report["skipped"].toArray()) skipped.append(v.toString());
+        win.setStatus(QString("svg: %1 shapes%2").arg(report["added"].toInt())
+                          .arg(skipped.isEmpty() ? "" : ", skipped " + skipped.join(",")));
+    });
+    fileMenu->addAction("Export SVG…", &win, [&win]() {
+        QString path = QFileDialog::getSaveFileName(&win, "Export SVG", {}, "SVG (*.svg)");
+        if (path.isEmpty()) return;
+        QString e;
+        if (!exportSvg(win.doc(), path, false, &e)) QMessageBox::warning(&win, "photon-paint", e);
+        else win.setStatus("exported " + path);
     });
     auto crunchAction = [&win](const QString &lossy, bool useSize) {
         CrunchOpts opts;

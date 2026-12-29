@@ -19,6 +19,17 @@ Fast image editor for games. Kit-bashing first, agents first.
   quant565/555/444/chroma2 (idempotent grid — re-saving never degrades).
 - No generation loss: settled blobs/tiles are copied byte-identical across
   save/compact/save-as; only edited tiles re-encode.
+- Text nodes: fonts referenced by path/family/hash, never packed;
+  `fonts` / `inspect --fonts` polls requirements + glyphs used. Missing
+  font falls back (chain, then bundled DejaVu Sans) and says so. Layout
+  (glyphs/advances/baseline) cached, pixels rasterized at zoom.
+- Shape/area nodes: rect/rounded/ellipse/polygon/polyline/path, fill/
+  gradient/stroke, semantic tags (hitbox/spawn/placement/trigger/
+  collision) exporting as data (px + normalized) — ghosted in GUI, not
+  flattened. SVG subset import/export (basic shapes/text, skipped
+  elements reported); no SVG filters/scripts.
+- Perspective per node/group: tilt X/Y + distance, or drag corners.
+  GPU warp on canvas, CPU warp on export; quad in export manifest.
 - Non-destructive filters, GPU in GUI, CPU for headless export.
 - `.ppaint`: sparse deduplicated tiles, incremental save. [FORMAT.md](FORMAT.md)
 - Every GUI op is a CLI op: `photon-paint help`

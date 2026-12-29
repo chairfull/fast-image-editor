@@ -9,6 +9,7 @@
 #include <QHash>
 #include <QPair>
 #include <QPainter>
+#include <QFont>
 
 namespace pp {
 
@@ -66,7 +67,7 @@ struct Island {
     static Island fromJson(const QJsonObject &o);
 };
 struct Node {
-    QString id, name, type = "raster"; // raster|group|instance|stamp|marker
+    QString id, name, type = "raster"; // raster|group|instance|stamp|marker|text|shape
     bool visible = true;
     double opacity = 1.0;
     QString blend = "normal";
@@ -102,6 +103,30 @@ struct Node {
     QVector<Placement> placements;
     // marker
     QVector<Marker> markers;
+    // text (font referenced, never packed; layout cache, no baked pixels)
+    QString text, fontFamily = "DejaVu Sans", fontStyle = "Regular";
+    QString fontPath, fontHash; // path hint, relative to doc when possible
+    QStringList fontFallbacks;
+    double fontSize = 48, letterSpacing = 0, lineHeight = 1.0, boxW = 0;
+    QString align = "left", textColor = "#1e1e1e", strokeColor = "#000000";
+    double textStrokeW = 0;
+    QString anchor = "tl"; // tl tc tr ml mc mr bl bc br
+    QJsonObject textLayout; // cached glyphs/lines/bounds (see FORMAT.md)
+    // shape (basic semantic geometry, not full SVG)
+    QString shapeKind = "rect"; // rect|rounded|ellipse|polygon|polyline|path
+    QVector<QPointF> shapePoints; // polygon/polyline/path anchors, local coords
+    QVector<QPointF> shapeCtrls; // path cubic controls, 2 per segment
+    double shapeW = 100, shapeH = 100, cornerRadius = 12;
+    QString fill = "#3a7bd5", fill2; // fill2 set = linear gradient fill->fill2
+    QString shapeStroke = "#1e1e1e";
+    double shapeStrokeW = 2;
+    QString strokeCap = "round", strokeJoin = "round", dash; // dash "6,4"
+    QString semanticTag = "none"; // none|hitbox|spawn|placement|trigger|collision|custom
+    // perspective quad (no scene camera): corners in node-local coords,
+    // authoritative; tilt params regenerate them from local bounds.
+    bool hasPersp = false;
+    QVector<QPointF> perspCorners; // TL TR BR BL
+    double tiltX = 0, tiltY = 0, perspDist = 800;
     QTransform transform() const;
     QJsonObject toJson() const;
     static Node fromJson(const QJsonObject &o);
@@ -175,7 +200,7 @@ QString effectiveStorage(const Document &doc, const Node &node);
 // one nesting level: group children are flat; deeper structure = symbol
 bool groupNodes(Symbol &sym, const QStringList &ids, const QString &name, QString *err,
                 QString *groupId = nullptr);
-bool ungroupNode(Symbol &sym, const QString &id, QString *err);
+bool ungroupNode(Symbol &sym, const QString &id, QString *err, Document *doc = nullptr);
 bool moveNode(Symbol &sym, const QString &id, const QString &parentGroupId, int index,
               QString *err);
 bool deleteNode(Symbol &sym, const QString &id);
@@ -231,11 +256,12 @@ QRect alphaBBox(const QImage &img);
 // rendering
 struct DrawItem {
     QImage img;
-    QTransform xf; // image pixels -> canvas
+    QTransform xf; // image pixels -> canvas (may be projective: perspective)
     QVector<Filter> filters;
     QString blend = "normal";
     double opacity = 1.0;
     QString name;
+    bool dataOnly = false; // semantic area: GUI overlay, skipped in flatten/export
 };
 struct PlacedMarker { Marker marker; QTransform xf; QString nodeName; };
 void collectItems(Document &doc, const Symbol &sym, const QTransform &base, double opacity,
@@ -267,7 +293,33 @@ QJsonObject crunchDocument(Document &doc, const CrunchOpts &opts, QString *err);
 
 // export
 bool exportFlatten(Document &doc, const QString &outPath, QString *err);
-bool exportSeparate(Document &doc, const QString &outDir, QString *err, QJsonObject *manifestOut = nullptr);
+bool exportSeparate(Document &doc, const QString &outDir, QString *err, QJsonObject *manifestOut = nullptr,
+                    bool outlineText = false);
+// text / fonts / shapes / perspective
+struct FontResolution {
+    QFont font;
+    QString status; // linked|shared|system|fallback|builtin
+    QString resolvedPath, familyUsed;
+    bool missing = false; // requested font not found; fallback/builtin in use
+};
+QString sharedFontDir();
+FontResolution resolveFont(const Document &doc, const Node &node);
+QJsonObject layoutText(Document &doc, const Node &node); // glyphs/lines/bounds
+void refreshTextLayout(Document &doc, Node &node);
+QRectF textLocalBounds(Document &doc, const Node &node);
+QImage renderTextImage(Document &doc, const Node &node, double scale, QPointF *offsetOut = nullptr);
+QPainterPath shapePath(const Node &node);
+QRectF shapeLocalBounds(const Node &node);
+QImage renderShapeImage(Document &doc, const Node &node, double scale, QPointF *offsetOut = nullptr);
+QVector<QPointF> perspCornersFor(const QRectF &bounds, double tiltX, double tiltY, double dist);
+bool setPerspective(Document &doc, Node &node, double tiltX, double tiltY, double dist, QString *err);
+bool setPerspectiveCorners(Node &node, const QVector<QPointF> &corners, QString *err);
+void clearPerspective(Node &node);
+QJsonObject fontsJson(Document &doc); // pollable: required + resolved/missing + glyphs
+QJsonObject exportDataJson(Document &doc, bool outlineText = false); // texts/shapes/fonts
+bool importSvg(Document &doc, Symbol &sym, const QString &path, QString *err,
+               QJsonObject *report = nullptr);
+bool exportSvg(Document &doc, const QString &outPath, bool outlineText, QString *err);
 QJsonObject stampExportJson(Document &doc);
 QPointF documentOrigin(Document &doc);
 
