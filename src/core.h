@@ -1,0 +1,185 @@
+#pragma once
+#include <QImage>
+#include <QJsonObject>
+#include <QMap>
+#include <QSet>
+#include <QString>
+#include <QTransform>
+#include <QVector>
+#include <QHash>
+#include <QPair>
+#include <QPainter>
+
+namespace pp {
+
+constexpr int TILE = 256;
+constexpr int MAX_DEPTH = 16;
+
+QString newId();
+QString sha256Hex(const QByteArray &data);
+QString fileSha256(const QString &path);
+QImage loadImageFile(const QString &path, QString *err = nullptr);
+bool saveImageFile(const QImage &img, const QString &path, int quality = 90, QString *err = nullptr);
+
+struct Filter {
+    QString type;
+    QMap<QString, double> params;
+    bool enabled = true;
+    QJsonObject toJson() const;
+    static Filter fromJson(const QJsonObject &o);
+};
+struct ParamSpec { QString name; double min, max, def; };
+QVector<ParamSpec> filterParamSpecs(const QString &type);
+QStringList filterTypes();
+Filter defaultFilter(const QString &type);
+QImage applyFilterCpu(const QImage &in, const Filter &f);
+QImage applyFiltersCpu(QImage img, const QVector<Filter> &fs);
+// GLSL fragment shader implementing the same filters; uniforms:
+// sampler2D uTex; int uType; vec4 uP; vec2 uTexel;
+extern const char *FILTER_FRAG;
+int filterTypeIndex(const QString &type);
+void filterParamsVec4(const Filter &f, float out[4]);
+
+struct Marker {
+    QString id, name, type = "point"; // point|box|polygon
+    double x = 0, y = 0, w = 0, h = 0;
+    QVector<QPointF> points;
+    QJsonObject toJson() const;
+    static Marker fromJson(const QJsonObject &o);
+};
+struct Placement {
+    QString symbolId;
+    bool useCell = true;
+    int cellX = 0, cellY = 0;
+    double x = 0, y = 0, rotation = 0, scaleX = 1, scaleY = 1;
+    bool flipX = false, flipY = false;
+    QString variant; // "group=option"
+    QJsonObject toJson() const;
+    static Placement fromJson(const QJsonObject &o);
+};
+struct Node {
+    QString id, name, type = "raster"; // raster|group|instance|stamp|marker
+    bool visible = true;
+    double opacity = 1.0;
+    QString blend = "normal";
+    QString exportMode = "inherit"; // inherit|separate|flatten|omit|data
+    QStringList tags;
+    double x = 0, y = 0, scaleX = 1, scaleY = 1, rotation = 0;
+    bool flipX = false, flipY = false;
+    int frame = -1; // -1 = all frames
+    QString variantGroup, variantOption;
+    QVector<Filter> filters;
+    // raster
+    QMap<QString, QString> tiles; // "tx,ty" -> tile hash
+    int contentW = 0, contentH = 0;
+    QString sourcePath, sourceHash;
+    bool linked = false;
+    QMap<QString, QString> maskTiles;
+    bool maskEnabled = false, maskInvert = false;
+    // group
+    QVector<Node> children;
+    // instance / stamp
+    QString symbolId;
+    QString clipName;
+    int clipFrame = 0;
+    QMap<QString, QString> variantChoices;
+    double gridW = 64, gridH = 64;
+    QVector<Placement> placements;
+    // marker
+    QVector<Marker> markers;
+    QTransform transform() const;
+    QJsonObject toJson() const;
+    static Node fromJson(const QJsonObject &o);
+};
+struct VariantGroup { QString name; QStringList options; QString def; };
+struct Clip { QString name; int start = 0, end = 0; double fps = 12; QString mode = "loop"; };
+struct Symbol {
+    QString id, name;
+    int w = 0, h = 0;
+    QVector<Node> nodes;
+    QVector<VariantGroup> variantGroups;
+    QVector<Clip> clips;
+    QJsonObject toJson() const;
+    static Symbol fromJson(const QJsonObject &o);
+};
+
+struct TileStore {
+    QHash<QString, QImage> cache;
+    QHash<QString, QPair<qint64, qint64>> fileOffsets; // hash -> (payload offset, payload len)
+    QSet<QString> inFile;
+    QString filePath;
+    QImage get(const QString &hash);
+    QString put(const QImage &tile); // returns hash
+    QString putTemp(const QImage &tile); // deferred hash, resolved on save
+    void clearCache() { cache.clear(); }
+};
+
+struct Document {
+    QString name = "untitled";
+    int w = 1920, h = 1080;
+    QString rootId;
+    QVector<Symbol> symbols;
+    TileStore tiles;
+    QString filePath;
+    int generation = 0;
+    Symbol *symbol(const QString &id);
+    const Symbol *symbol(const QString &id) const;
+    Symbol *symbolByName(const QString &name);
+    Symbol *root();
+    const Symbol *root() const;
+    QJsonObject manifest() const;
+    static bool fromManifest(const QJsonObject &o, Document &doc, QString *err);
+    QSet<QString> referencedTiles() const;
+};
+
+Document makeDocument(const QString &name, int w, int h);
+Node *findNode(Symbol &sym, const QString &nameOrId);
+Node *findNodeDeep(QVector<Node> &nodes, const QString &nameOrId);
+QStringList nodeNames(const Symbol &sym);
+
+// cycle check: may parentSymbol contain an instance/stamp of targetSymbol?
+bool canContain(const Document &doc, const QString &parentId, const QString &targetId, QString *cyclePath);
+bool validateDag(const Document &doc, QString *err);
+
+// kit-bash
+Node importImageAsLayer(Document &doc, const QString &path, bool linked, QString *err);
+bool relinkLayer(Document &doc, Node &node, const QString &path, QString *err);
+void sliceIntoTiles(Document &doc, Node &node, const QImage &img);
+QImage composeRaster(Document &doc, const Node &node); // bbox image, mask applied; offset via rasterOffset
+QPoint rasterOffset(const Node &node);
+void paintStamp(Document &doc, Node &node, QPointF localPos, double radius, QColor color, bool erase);
+QRect alphaBBox(const QImage &img);
+
+// rendering
+struct DrawItem {
+    QImage img;
+    QTransform xf; // image pixels -> canvas
+    QVector<Filter> filters;
+    QString blend = "normal";
+    double opacity = 1.0;
+    QString name;
+};
+struct PlacedMarker { Marker marker; QTransform xf; QString nodeName; };
+void collectItems(Document &doc, const Symbol &sym, const QTransform &base, double opacity,
+                  const QMap<QString, QString> &choices, int frame, int depth,
+                  QVector<DrawItem> &items, QVector<PlacedMarker> *markers = nullptr,
+                  double imgScale = 1.0);
+QImage renderSymbolCpu(Document &doc, const Symbol &sym, double scale = 1.0,
+                       const QMap<QString, QString> &choices = {}, int frame = -1);
+QImage renderNodeCpu(Document &doc, const Symbol &parent, const Node &node, QSize canvas);
+QPainter::CompositionMode blendMode(const QString &blend);
+
+// format (.ppaint append-only pack)
+bool saveDocument(Document &doc, const QString &path, bool forceFull, QString *err, qint64 *bytesWritten = nullptr);
+bool loadDocument(const QString &path, Document &doc, QString *err);
+bool extractPreview(const QString &path, const QString &outPath, QString *err, qint64 *previewBytes = nullptr);
+QJsonObject inspectDocument(const QString &path, QString *err);
+bool unpackDocument(const QString &path, const QString &outDir, QString *err);
+
+// export
+bool exportFlatten(Document &doc, const QString &outPath, QString *err);
+bool exportSeparate(Document &doc, const QString &outDir, QString *err, QJsonObject *manifestOut = nullptr);
+QJsonObject stampExportJson(Document &doc);
+QPointF documentOrigin(Document &doc);
+
+} // namespace pp

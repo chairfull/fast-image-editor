@@ -1,0 +1,530 @@
+#include <QApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <cstdio>
+#include "core.h"
+#include "gui.h"
+
+using namespace pp;
+
+static qint64 g_startMs = 0;
+static int fail(const QString &msg) {
+    fprintf(stderr, "error: %s\n", qPrintable(msg));
+    return 1;
+}
+static void printJson(const QJsonObject &o) {
+    printf("%s\n", QJsonDocument(o).toJson(QJsonDocument::Compact).constData());
+}
+struct Args {
+    QStringList pos;
+    QMap<QString, QStringList> opts;
+    bool has(const QString &k) const { return opts.contains(k); }
+    QString get(const QString &k, const QString &def = {}) const {
+        return opts.contains(k) && !opts[k].isEmpty() ? opts[k].first() : def;
+    }
+};
+static Args parseArgs(const QStringList &argv, int from) {
+    Args a;
+    for (int i = from; i < argv.size(); i++) {
+        QString s = argv[i];
+        if (s.startsWith("--")) {
+            QString key = s.mid(2);
+            QString val;
+            int eq = key.indexOf('=');
+            if (eq >= 0) { val = key.mid(eq + 1); key = key.left(eq); }
+            else if (i + 1 < argv.size() && !argv[i + 1].startsWith("--")) val = argv[++i];
+            a.opts[key].append(val);
+        } else a.pos.append(s);
+    }
+    return a;
+}
+static bool loadOrFail(const QString &path, Document &doc) {
+    QString err;
+    if (!loadDocument(path, doc, &err)) { fail(err); return false; }
+    return true;
+}
+static bool saveOrFail(Document &doc, const QString &path, bool full = false) {
+    QString err;
+    if (!saveDocument(doc, path, full, &err)) { fail(err); return false; }
+    return true;
+}
+static Symbol *targetSymbol(Document &doc, const Args &a, const QString &key = "into") {
+    if (a.has(key)) return doc.symbolByName(a.get(key));
+    return doc.root();
+}
+static Node *nodeArg(Document &doc, const Args &a) {
+    Symbol *sym = targetSymbol(doc, a);
+    if (!sym) return nullptr;
+    QString name = a.get("layer", a.get("node"));
+    if (name.isEmpty() && !sym->nodes.isEmpty()) return &sym->nodes.last();
+    return findNode(*sym, name);
+}
+
+static int benchEdit(const QString &path) {
+    Document doc;
+    if (!loadOrFail(path, doc)) return 1;
+    QJsonObject out;
+    Symbol *root = doc.root();
+    // brush stamps into a scratch raster node (in-memory)
+    Node scratch; scratch.id = newId(); scratch.name = "bench"; scratch.type = "raster";
+    scratch.contentW = doc.w; scratch.contentH = doc.h;
+    QElapsedTimer t; t.start();
+    int stamps = 200;
+    for (int i = 0; i < stamps; i++)
+        paintStamp(doc, scratch, {double((i * 37) % qMax(1, doc.w)), double((i * 53) % qMax(1, doc.h))},
+                   32, QColor(200, 40, 40, 180), false);
+    out["brush_stamp_ms"] = double(t.nsecsElapsed()) / 1e6 / stamps;
+    out["brush_stamps_per_sec"] = 1000.0 / out["brush_stamp_ms"].toDouble();
+    // CPU filter chain on flattened canvas
+    QImage flat = renderSymbolCpu(doc, *root);
+    QVector<Filter> chain = {defaultFilter("hsv"), defaultFilter("blur"),
+                             defaultFilter("brightness_contrast")};
+    chain[0].params["hue"] = 40; chain[1].params["radius"] = 6;
+    chain[2].params["contrast"] = 0.2;
+    t.restart();
+    int cpuRuns = 5;
+    for (int i = 0; i < cpuRuns; i++) { QImage r = applyFiltersCpu(flat, chain); Q_UNUSED(r); }
+    out["filter_cpu_ms"] = double(t.nsecsElapsed()) / 1e6 / cpuRuns;
+    double gpuMs = -1; QString gerr;
+    if (benchGpuFilter(flat, chain, &gpuMs, &gerr)) out["filter_gpu_ms"] = gpuMs;
+    else out["filter_gpu_error"] = gerr;
+    // transform re-render: move top layer, composite
+    t.restart();
+    int trRuns = 5;
+    for (int i = 0; i < trRuns; i++) {
+        if (!root->nodes.isEmpty()) root->nodes.last().x += 1;
+        QImage r = renderSymbolCpu(doc, *root);
+        Q_UNUSED(r);
+    }
+    out["transform_render_cpu_ms"] = double(t.nsecsElapsed()) / 1e6 / trRuns;
+    // incremental save after small edit vs full save (on copies)
+    QString incPath = path + ".bench-inc.ppaint";
+    QFile::remove(incPath);
+    QFile::copy(path, incPath);
+    Document inc;
+    if (loadDocument(incPath, inc, &gerr)) {
+        if (!inc.root()->nodes.isEmpty()) {
+            Node *n = nullptr;
+            for (auto &node : inc.root()->nodes) if (node.type == "raster") n = &node;
+            if (n) paintStamp(inc, *n, {100, 100}, 16, QColor(0, 255, 0), false);
+        }
+        qint64 before = QFileInfo(incPath).size(), written = 0;
+        t.restart();
+        QString e;
+        saveDocument(inc, incPath, false, &e, &written);
+        out["incremental_save_ms"] = double(t.nsecsElapsed()) / 1e6;
+        out["incremental_bytes_written"] = written;
+        out["file_bytes_before"] = before;
+        QString fullPath = path + ".bench-full.ppaint";
+        t.restart();
+        saveDocument(inc, fullPath, true, &e, &written);
+        out["full_save_ms"] = double(t.nsecsElapsed()) / 1e6;
+        out["full_bytes_written"] = written;
+        QFile::remove(fullPath);
+    }
+    QFile::remove(incPath);
+    out["width"] = doc.w; out["height"] = doc.h;
+    out["layers"] = root ? int(root->nodes.size()) : 0;
+    printJson(out);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    g_startMs = QDateTime::currentMSecsSinceEpoch();
+    QStringList argvList;
+    for (int i = 0; i < argc; i++) argvList.append(QString::fromLocal8Bit(argv[i]));
+    QString cmd = argc > 1 ? argvList[1] : QString();
+    if (cmd == "--bench-edit") cmd = "bench-edit";
+    QStringList cliCmds = {"create", "import", "add-layer", "add-filter", "set-filter",
+                           "set-export", "add-marker", "create-symbol", "add-instance",
+                           "add-stamp", "add-variant-group", "set-variant", "add-clip",
+                           "export", "export-separate", "export-stamps", "preview",
+                           "extract-preview", "inspect", "unpack", "compact", "relink",
+                           "transform", "duplicate", "crop", "add-mask", "bench-edit",
+                           "layers", "help", "--help"};
+    bool isCli = cliCmds.contains(cmd);
+    if (isCli && qEnvironmentVariableIsEmpty("DISPLAY"))
+        qputenv("QT_QPA_PLATFORM", "offscreen");
+    // CLI ops (except bench-edit's GL) run on QCoreApplication: no platform
+    // plugin, faster agent calls. GUI + bench-edit need QApplication.
+    QCoreApplication *appPtr = nullptr;
+    if (!isCli || cmd == "bench-edit") appPtr = new QApplication(argc, argv);
+    else appPtr = new QCoreApplication(argc, argv);
+    QCoreApplication::setApplicationName("photon-paint");
+    Q_UNUSED(appPtr);
+
+    if (!isCli) {
+        GuiOptions opts;
+        opts.startMs = g_startMs;
+        Args a = parseArgs(argvList, 1);
+        opts.files = a.pos;
+        opts.kitbash = a.has("kitbash");
+        if (a.has("kitbash") && !a.get("kitbash").isEmpty()) opts.files.prepend(a.get("kitbash"));
+        opts.screenshot = a.get("screenshot");
+        opts.benchBoot = a.has("bench-boot");
+        if (opts.benchBoot && !a.get("bench-boot").isEmpty()) opts.files.prepend(a.get("bench-boot"));
+        if (a.has("add-layer")) {
+            opts.addLayerDoc = a.get("add-layer");
+            if (!a.pos.isEmpty()) opts.addLayerImg = a.pos[0];
+        }
+        return runGui(opts);
+    }
+
+    Args a = parseArgs(argvList, 2);
+    QString err;
+    if (cmd == "help" || cmd == "--help") {
+        printf("photon-paint — agent-first fast image editor\n"
+               "GUI: photon-paint [doc.ppaint|img...] [--kitbash img...] [--add-layer doc img]\n"
+               "CLI: create OUT --size WxH | import DOC img... [--linked] [--into SYM]\n"
+               " add-layer DOC --name N | add-filter DOC --layer L --type T [--param k=v]...\n"
+               " set-export DOC --layer L --mode separate|flatten|omit|data|inherit\n"
+               " add-marker DOC --name M --type point|box|polygon --x --y [--w --h] [--points x,y;...]\n"
+               " create-symbol DOC --name S --size WxH | add-instance DOC --symbol S [--into SYM] --x --y [--clip C] [--variant g=o]\n"
+               " add-stamp DOC --symbol S --name N --grid 64 --cells 0,0;1,0 [--into SYM]\n"
+               " add-variant-group DOC --group G --options a,b --default a [--into SYM]\n"
+               " set-variant DOC --layer L --group G --option O | add-clip DOC --name C --start --end --fps --mode loop|pingpong|once\n"
+               " transform DOC --layer L [--x --y --scale --rotate --flip-x --opacity --blend]\n"
+               " duplicate DOC --layer L | relink DOC --layer L img | crop DOC --rect x,y,w,h\n"
+               " add-mask DOC --layer L img [--invert]\n"
+               " export DOC out.png|out.webp | export-separate DOC dir | export-stamps DOC [out.json]\n"
+               " preview DOC out.png | extract-preview DOC out.png | inspect DOC | unpack DOC dir\n"
+               " compact DOC | layers DOC | bench-edit DOC\n");
+        return 0;
+    }
+    if (cmd == "create") {
+        if (a.pos.isEmpty()) return fail("create needs OUT.ppaint");
+        QString size = a.get("size", "1920x1080");
+        auto parts = size.split('x');
+        int w = parts.value(0).toInt(), h = parts.value(1).toInt();
+        if (w <= 0 || h <= 0) return fail("bad --size " + size);
+        Document doc = makeDocument(a.get("name", QFileInfo(a.pos[0]).completeBaseName()), w, h);
+        if (!saveOrFail(doc, a.pos[0], true)) return 1;
+        printJson({{"created", a.pos[0]}, {"width", w}, {"height", h}});
+        return 0;
+    }
+    if (a.pos.isEmpty()) return fail(cmd + " needs a .ppaint path");
+    QString path = a.pos[0];
+
+    if (cmd == "inspect") {
+        QJsonObject o = inspectDocument(path, &err);
+        if (o.isEmpty()) return fail(err);
+        printJson(o);
+        return 0;
+    }
+    if (cmd == "extract-preview") {
+        if (a.pos.size() < 2) return fail("extract-preview DOC OUT");
+        qint64 bytes = 0;
+        if (!extractPreview(path, a.pos[1], &err, &bytes)) return fail(err);
+        printJson({{"preview", a.pos[1]}, {"preview_bytes", bytes}});
+        return 0;
+    }
+    if (cmd == "unpack") {
+        if (a.pos.size() < 2) return fail("unpack DOC DIR");
+        if (!unpackDocument(path, a.pos[1], &err)) return fail(err);
+        printJson({{"unpacked", a.pos[1]}});
+        return 0;
+    }
+    if (cmd == "bench-edit") return benchEdit(path);
+
+    Document doc;
+    if (!loadOrFail(path, doc)) return 1;
+    Symbol *root = doc.root();
+
+    if (cmd == "layers") {
+        QJsonArray arr;
+        for (auto &n : root->nodes)
+            arr.append(QJsonObject{{"name", n.name}, {"type", n.type},
+                                   {"export", n.exportMode}, {"visible", n.visible},
+                                   {"x", n.x}, {"y", n.y}, {"scale", n.scaleX},
+                                   {"filters", int(n.filters.size())}});
+        printJson({{"layers", arr}});
+        return 0;
+    }
+    if (cmd == "export") {
+        if (a.pos.size() < 2) return fail("export DOC OUT");
+        if (!exportFlatten(doc, a.pos[1], &err)) return fail(err);
+        printJson({{"exported", a.pos[1]}, {"bytes", QFileInfo(a.pos[1]).size()}});
+        return 0;
+    }
+    if (cmd == "preview") {
+        if (a.pos.size() < 2) return fail("preview DOC OUT");
+        double scale = qMin(1.0, 512.0 / qMax(1, qMax(doc.w, doc.h)));
+        QImage img = renderSymbolCpu(doc, *root, scale);
+        if (!saveImageFile(img, a.pos[1], 90, &err)) return fail(err);
+        printJson({{"preview", a.pos[1]}, {"width", img.width()}, {"height", img.height()}});
+        return 0;
+    }
+    if (cmd == "export-separate") {
+        if (a.pos.size() < 2) return fail("export-separate DOC DIR");
+        QJsonObject manifest;
+        if (!exportSeparate(doc, a.pos[1], &err, &manifest)) return fail(err);
+        printJson(manifest);
+        return 0;
+    }
+    if (cmd == "export-stamps") {
+        QJsonObject o = stampExportJson(doc);
+        if (a.pos.size() >= 2) {
+            QFile f(a.pos[1]);
+            if (!f.open(QIODevice::WriteOnly)) return fail("cannot write " + a.pos[1]);
+            f.write(QJsonDocument(o).toJson(QJsonDocument::Indented));
+        }
+        printJson(o);
+        return 0;
+    }
+    if (cmd == "compact") {
+        qint64 before = QFileInfo(path).size(), written = 0;
+        if (!saveDocument(doc, path, true, &err, &written)) return fail(err);
+        printJson({{"compacted", path}, {"before", before},
+                   {"after", QFileInfo(path).size()}});
+        return 0;
+    }
+
+    // mutating commands: modify + incremental save
+    if (cmd == "import") {
+        Symbol *sym = targetSymbol(doc, a);
+        if (!sym) return fail("no such symbol: " + a.get("into"));
+        QStringList imgs = a.pos.mid(1);
+        if (imgs.isEmpty()) return fail("import DOC img...");
+        QJsonArray added;
+        for (auto &img : imgs) {
+            Node n = importImageAsLayer(doc, img, a.has("linked"), &err);
+            if (!err.isEmpty()) return fail(err);
+            if (a.has("name") && imgs.size() == 1) n.name = a.get("name");
+            if (a.has("at")) {
+                auto p = a.get("at").split(',');
+                n.x = p.value(0).toDouble(); n.y = p.value(1).toDouble();
+            }
+            if (a.has("scale")) n.scaleX = n.scaleY = a.get("scale").toDouble();
+            if (a.has("export")) n.exportMode = a.get("export");
+            sym->nodes.append(n);
+            added.append(n.name);
+        }
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"added", added}});
+        return 0;
+    }
+    if (cmd == "add-layer") {
+        Symbol *sym = targetSymbol(doc, a);
+        Node n; n.id = newId();
+        n.name = a.get("name", "layer" + QString::number(sym->nodes.size() + 1));
+        n.type = "raster"; n.contentW = sym->w; n.contentH = sym->h;
+        if (a.has("export")) n.exportMode = a.get("export");
+        sym->nodes.append(n);
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"added", n.name}});
+        return 0;
+    }
+    if (cmd == "add-filter" || cmd == "set-filter") {
+        Node *n = nodeArg(doc, a);
+        if (!n) return fail("no such layer");
+        Filter f = defaultFilter(a.get("type", "hsv"));
+        if (!filterTypes().contains(f.type)) return fail("unknown filter " + f.type);
+        for (auto &kv : a.opts.value("param")) {
+            auto parts = kv.split('=');
+            if (parts.size() == 2) f.params[parts[0]] = parts[1].toDouble();
+        }
+        if (cmd == "set-filter") n->filters.clear();
+        n->filters.append(f);
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"layer", n->name}, {"filters", int(n->filters.size())}});
+        return 0;
+    }
+    if (cmd == "set-export") {
+        Node *n = nodeArg(doc, a);
+        if (!n) return fail("no such layer");
+        n->exportMode = a.get("mode", "inherit");
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"layer", n->name}, {"export", n->exportMode}});
+        return 0;
+    }
+    if (cmd == "add-marker") {
+        Symbol *sym = targetSymbol(doc, a);
+        Node *holder = nullptr;
+        for (auto &n : sym->nodes) if (n.type == "marker") holder = &n;
+        if (!holder) {
+            Node mn; mn.id = newId(); mn.name = "markers"; mn.type = "marker";
+            mn.exportMode = "data";
+            sym->nodes.append(mn);
+            holder = &sym->nodes.last();
+        }
+        Marker m;
+        m.id = newId();
+        m.name = a.get("name", "marker");
+        m.type = a.get("type", "point");
+        m.x = a.get("x", "0").toDouble(); m.y = a.get("y", "0").toDouble();
+        m.w = a.get("w", "0").toDouble(); m.h = a.get("h", "0").toDouble();
+        if (a.has("points")) {
+            for (auto &pt : a.get("points").split(';')) {
+                auto xy = pt.split(',');
+                if (xy.size() == 2) m.points.append({xy[0].toDouble(), xy[1].toDouble()});
+            }
+        }
+        holder->markers.append(m);
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"marker", m.name}, {"type", m.type}});
+        return 0;
+    }
+    if (cmd == "create-symbol") {
+        QString size = a.get("size", "256x256");
+        auto parts = size.split('x');
+        Symbol s; s.id = newId();
+        s.name = a.get("name", "symbol" + QString::number(doc.symbols.size()));
+        s.w = parts.value(0).toInt(); s.h = parts.value(1).toInt();
+        doc.symbols.append(s);
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"symbol", s.name}, {"id", s.id}});
+        return 0;
+    }
+    if (cmd == "add-instance" || cmd == "add-stamp") {
+        Symbol *into = targetSymbol(doc, a);
+        Symbol *target = doc.symbolByName(a.get("symbol"));
+        if (!into || !target) return fail("no such symbol");
+        QString cycle;
+        if (!canContain(doc, into->id, target->id, &cycle))
+            return fail("recursion rejected: " + cycle);
+        Node n; n.id = newId();
+        n.type = cmd == "add-instance" ? "instance" : "stamp";
+        n.name = a.get("name", target->name + (cmd == "add-stamp" ? " stamps" : ""));
+        n.symbolId = target->id;
+        n.x = a.get("x", "0").toDouble(); n.y = a.get("y", "0").toDouble();
+        if (a.has("scale")) n.scaleX = n.scaleY = a.get("scale").toDouble();
+        if (a.has("rotate")) n.rotation = a.get("rotate").toDouble();
+        if (a.has("clip")) n.clipName = a.get("clip");
+        if (a.has("frame")) n.clipFrame = a.get("frame").toInt();
+        for (auto &v : a.opts.value("variant")) {
+            auto parts = v.split('=');
+            if (parts.size() == 2) n.variantChoices[parts[0]] = parts[1];
+        }
+        if (cmd == "add-stamp") {
+            n.gridW = n.gridH = a.get("grid", "64").toDouble();
+            for (auto &cell : a.get("cells").split(';', Qt::SkipEmptyParts)) {
+                auto xy = cell.split(',');
+                Placement p;
+                p.symbolId = target->id;
+                p.cellX = xy.value(0).toInt(); p.cellY = xy.value(1).toInt();
+                if (xy.size() > 2) p.flipX = xy[2].contains('x');
+                if (xy.size() > 2) p.flipY = xy[2].contains('y');
+                n.placements.append(p);
+            }
+            if (a.has("placements")) { // JSON array of placement objects (agent path)
+                QJsonArray arr = QJsonDocument::fromJson(a.get("placements").toUtf8()).array();
+                for (auto v : arr) {
+                    Placement p = Placement::fromJson(v.toObject());
+                    if (p.symbolId.isEmpty()) p.symbolId = target->id;
+                    else if (Symbol *s = doc.symbolByName(p.symbolId)) p.symbolId = s->id;
+                    n.placements.append(p);
+                }
+            }
+        }
+        into->nodes.append(n);
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"added", n.name}, {"type", n.type},
+                   {"placements", int(n.placements.size())}});
+        return 0;
+    }
+    if (cmd == "add-variant-group") {
+        Symbol *sym = targetSymbol(doc, a);
+        VariantGroup g;
+        g.name = a.get("group");
+        g.options = a.get("options").split(',', Qt::SkipEmptyParts);
+        g.def = a.get("default", g.options.value(0));
+        sym->variantGroups.append(g);
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"variant_group", g.name}, {"options", QJsonArray::fromStringList(g.options)}});
+        return 0;
+    }
+    if (cmd == "set-variant") {
+        Node *n = nodeArg(doc, a);
+        if (!n) return fail("no such layer");
+        n->variantGroup = a.get("group");
+        n->variantOption = a.get("option");
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"layer", n->name}, {"variant_group", n->variantGroup},
+                   {"variant_option", n->variantOption}});
+        return 0;
+    }
+    if (cmd == "add-clip") {
+        Symbol *sym = targetSymbol(doc, a);
+        Clip c;
+        c.name = a.get("name", "clip");
+        c.start = a.get("start", "0").toInt();
+        c.end = a.get("end", "0").toInt();
+        c.fps = a.get("fps", "12").toDouble();
+        c.mode = a.get("mode", "loop");
+        sym->clips.append(c);
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"clip", c.name}, {"start", c.start}, {"end", c.end}});
+        return 0;
+    }
+    if (cmd == "transform") {
+        Node *n = nodeArg(doc, a);
+        if (!n) return fail("no such layer");
+        if (a.has("x")) n->x = a.get("x").toDouble();
+        if (a.has("y")) n->y = a.get("y").toDouble();
+        if (a.has("scale")) n->scaleX = n->scaleY = a.get("scale").toDouble();
+        if (a.has("rotate")) n->rotation = a.get("rotate").toDouble();
+        if (a.has("flip-x")) n->flipX = !n->flipX;
+        if (a.has("flip-y")) n->flipY = !n->flipY;
+        if (a.has("opacity")) n->opacity = a.get("opacity").toDouble();
+        if (a.has("blend")) n->blend = a.get("blend");
+        if (a.has("frame")) n->frame = a.get("frame").toInt();
+        if (a.has("visible")) n->visible = a.get("visible") != "0";
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"layer", n->name}, {"x", n->x}, {"y", n->y}, {"scale", n->scaleX}});
+        return 0;
+    }
+    if (cmd == "duplicate") {
+        Symbol *sym = targetSymbol(doc, a);
+        Node *n = nodeArg(doc, a);
+        if (!n) return fail("no such layer");
+        Node copy = *n;
+        copy.id = newId();
+        copy.name = n->name + " copy";
+        copy.x += 16; copy.y += 16;
+        sym->nodes.append(copy);
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"added", copy.name}});
+        return 0;
+    }
+    if (cmd == "relink") {
+        Node *n = nodeArg(doc, a);
+        if (!n || a.pos.size() < 2) return fail("relink DOC --layer L img");
+        if (!relinkLayer(doc, *n, a.pos[1], &err)) return fail(err);
+        if (a.has("linked")) n->linked = true;
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"layer", n->name}, {"source", n->sourcePath},
+                   {"x", n->x}, {"y", n->y}, {"filters", int(n->filters.size())}});
+        return 0;
+    }
+    if (cmd == "add-mask") {
+        Node *n = nodeArg(doc, a);
+        if (!n || a.pos.size() < 2) return fail("add-mask DOC --layer L img");
+        QImage mask = loadImageFile(a.pos[1], &err);
+        if (mask.isNull()) return fail(err);
+        Node tmp; tmp.type = "raster";
+        sliceIntoTiles(doc, tmp, mask);
+        n->maskTiles = tmp.tiles;
+        n->maskEnabled = true;
+        n->maskInvert = a.has("invert");
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"layer", n->name}, {"mask", true}});
+        return 0;
+    }
+    if (cmd == "crop") {
+        auto parts = a.get("rect").split(',');
+        if (parts.size() != 4) return fail("crop DOC --rect x,y,w,h");
+        double cx = parts[0].toDouble(), cy = parts[1].toDouble();
+        doc.w = parts[2].toInt(); doc.h = parts[3].toInt();
+        root->w = doc.w; root->h = doc.h;
+        for (auto &n : root->nodes) { n.x -= cx; n.y -= cy; }
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"width", doc.w}, {"height", doc.h}});
+        return 0;
+    }
+    return fail("unknown command " + cmd);
+}

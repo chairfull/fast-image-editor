@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Photon Paint
+Comment=Fast game-asset and photo editor
+Exec=photon-paint %f
+Icon=photon-paint
+Terminal=false
+Categories=Graphics;
+MimeType=application/x-photon-paint;image/png;image/jpeg;image/webp;
+StartupNotify=true
