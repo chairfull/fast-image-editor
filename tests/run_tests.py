@@ -139,4 +139,108 @@ with open(doc2, "ab") as f:
 info = jrun("inspect", doc2)
 check("torn tail ignored", info["width"] == 200)
 
+
+# ---- slice 2: groups (one level), codec/storage, workspace, old format ----
+import random, struct
+os.environ["XDG_CONFIG_HOME"] = os.path.join(ROOT, "config")
+
+def tile_payloads(path):
+    data = open(path, "rb").read()
+    assert data[:8] == b"PPAINT1\n"
+    out, pos = {}, 8
+    while pos + 8 <= len(data):
+        typ = data[pos:pos+4]; ln = struct.unpack("<I", data[pos+4:pos+8])[0]
+        payload = data[pos+8:pos+8+ln]
+        if len(payload) < ln: break
+        if typ == b"TILE":
+            out[payload[:64].decode()] = payload
+        pos += 8 + ln + 4
+    return out
+
+# old-format fixture (v1 zstd tiles) still loads + exports
+old = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "old-format.ppaint")
+info = jrun("inspect", old)
+check("old format loads", info["width"] == 300 and info["tile_codecs"].get("zstd", 0) >= 1)
+jrun("export", old, f"{ROOT}/old.png")
+check("old format exports", Image.open(f"{ROOT}/old.png").size == (300, 200))
+
+# groups: create, export separate, variant on group, one-level enforcement
+gdoc = f"{ROOT}/group.ppaint"
+jrun("create", gdoc, "--size", "200x200")
+jrun("import", gdoc, red, "--name", "body", "--at", "0,0", "--scale", "1")
+jrun("import", gdoc, green, "--name", "hat", "--at", "50,0")
+jrun("import", gdoc, blue, "--name", "bg", "--at", "0,100")
+out = jrun("group", gdoc, "--layers", "body,hat", "--name", "doll")
+check("group created", out["children"] == 2)
+layers = jrun("layers", gdoc)["layers"]
+by_name = {l["name"]: l for l in layers}
+check("group children depth", by_name["hat"]["depth"] == 1 and by_name["hat"]["parent"] == "doll")
+r = run("group", gdoc, "--layers", "doll,bg", expect=1)
+check("group nesting refused", "symbol" in r.stderr)
+r = run("move", gdoc, "--layer", "doll", "--group", "doll", expect=1)
+check("move group into group refused", "symbol" in r.stderr or "group" in r.stderr)
+jrun("move", gdoc, "--layer", "bg", "--group", "doll", "--index", "0")
+layers = jrun("layers", gdoc)["layers"]
+check("move into group", {l["name"]: l for l in layers}["bg"]["parent"] == "doll")
+jrun("move", gdoc, "--layer", "bg", "--top", "--index", "0")
+check("move to top", {l["name"]: l for l in jrun("layers", gdoc)["layers"]}["bg"]["depth"] == 0)
+jrun("set-export", gdoc, "--layer", "doll", "--mode", "separate")
+jrun("add-variant-group", gdoc, "--group", "outfit", "--options", "none,doll", "--default", "none")
+jrun("set-variant", gdoc, "--layer", "doll", "--group", "outfit", "--option", "doll")
+man = jrun("export-separate", gdoc, f"{ROOT}/gsep")
+units = {u["name"]: u for u in man["units"]}
+check("group separate unit + variant", "doll" in units
+      and units["doll"].get("variant_option") == "doll"
+      and os.path.getsize(f"{ROOT}/gsep/doll.png") > 0)
+# group flatten merges into parent unit
+jrun("set-export", gdoc, "--layer", "doll", "--mode", "flatten")
+man = jrun("export-separate", gdoc, f"{ROOT}/gsep2")
+check("group flatten merges", "doll" not in {u["name"] for u in man["units"]})
+jrun("ungroup", gdoc, "--layer", "doll")
+layers = jrun("layers", gdoc)["layers"]
+check("ungroup splices children", all(l["depth"] == 0 for l in layers) and len(layers) == 3)
+
+# codec choice + lossy storage on noisy photo-ish layer
+rng = random.Random(42)
+noise = Image.new("RGBA", (512, 512))
+noise.putdata([(rng.randrange(256), rng.randrange(256), rng.randrange(256), 255)
+               for _ in range(512 * 512)])
+noise.save(f"{ROOT}/noise.png")
+ndoc = f"{ROOT}/noise.ppaint"
+jrun("create", ndoc, "--size", "512x512")
+jrun("import", ndoc, f"{ROOT}/noise.png", "--name", "photo", "--at", "0,0", "--scale", "1")
+jrun("compact", ndoc)
+lossless_size = os.path.getsize(ndoc)
+info = jrun("inspect", ndoc)
+check("codec choice recorded", sum(info["tile_codecs"].values()) >= 4)
+jrun("set-storage", ndoc, "--layer", "photo", "--mode", "photo90")
+jrun("compact", ndoc)
+lossy_size = os.path.getsize(ndoc)
+info = jrun("inspect", ndoc)
+check("photo90 much smaller", lossy_size < lossless_size * 0.5
+      and info["tile_codecs"].get("webp_lossy", 0) >= 4)
+jrun("export", ndoc, f"{ROOT}/noise-out.png")
+check("lossy export runs", Image.open(f"{ROOT}/noise-out.png").size == (512, 512))
+# unedited lossy tiles: compact again -> tile payloads byte-identical
+before = tile_payloads(ndoc)
+jrun("compact", ndoc)
+after = tile_payloads(ndoc)
+check("unedited tile bytes unchanged on compact",
+      all(after[h] == p for h, p in before.items() if h in after) and len(after) >= 4)
+# incremental save appends only: existing prefix untouched
+prefix = open(ndoc, "rb").read()
+jrun("add-marker", ndoc, "--name", "origin", "--x", "1", "--y", "2")
+now = open(ndoc, "rb").read()
+check("incremental save keeps prefix", now[:len(prefix)] == prefix and len(now) > len(prefix))
+# doc-default storage
+jrun("set-storage", ndoc, "--mode", "photo95")
+check("doc storage default", jrun("inspect", ndoc)["storage_default"] == "photo95")
+
+# workspace persistence across processes, outside the .ppaint
+size_before = os.path.getsize(ndoc)
+jrun("workspace", ndoc, "--set", "zoom=2.5,tool=brush,markers=0")
+ws = jrun("workspace", ndoc)["workspace"]
+check("workspace persists", ws["zoom"] == 2.5 and ws["tool"] == "brush" and ws["markers"] is False)
+check("workspace does not dirty doc", os.path.getsize(ndoc) == size_before)
+
 print(f"{PASS} PASS")

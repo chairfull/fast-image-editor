@@ -14,6 +14,10 @@
 #include <cmath>
 #include <functional>
 #include <cstring>
+#include <thread>
+#include <vector>
+#include <atomic>
+#include <QSettings>
 #include <dlfcn.h>
 #include <zstd.h>
 
@@ -423,6 +427,7 @@ QJsonObject Node::toJson() const {
                   {"x", x}, {"y", y}, {"scale", QJsonArray{scaleX, scaleY}},
                   {"rotation", rotation}, {"flip", QJsonArray{flipX, flipY}}, {"frame", frame}};
     if (!tags.isEmpty()) o["tags"] = QJsonArray::fromStringList(tags);
+    if (storage != "inherit") o["storage"] = storage;
     if (!variantGroup.isEmpty()) { o["variant_group"] = variantGroup; o["variant_option"] = variantOption; }
     if (!filters.isEmpty()) {
         QJsonArray a; for (auto &f : filters) a.append(f.toJson());
@@ -469,6 +474,7 @@ Node Node::fromJson(const QJsonObject &o) {
     n.blend = o["blend"].toString("normal");
     n.exportMode = o["export"].toString("inherit");
     for (auto v : o["tags"].toArray()) n.tags.append(v.toString());
+    n.storage = o["storage"].toString("inherit");
     n.x = o["x"].toDouble(); n.y = o["y"].toDouble();
     QJsonArray s = o["scale"].toArray();
     if (s.size() == 2) { n.scaleX = s[0].toDouble(1); n.scaleY = s[1].toDouble(1); }
@@ -556,7 +562,7 @@ const Symbol *Document::root() const { return symbol(rootId); }
 QJsonObject Document::manifest() const {
     QJsonObject o{{"format", "photon-paint"}, {"version", 1}, {"name", name},
                   {"w", w}, {"h", h}, {"root", rootId}, {"generation", generation},
-                  {"tile_size", TILE}};
+                  {"tile_size", TILE}, {"storage", storageDefault}};
     QJsonArray a; for (auto &s : symbols) a.append(s.toJson());
     o["symbols"] = a;
     return o;
@@ -570,6 +576,7 @@ bool Document::fromManifest(const QJsonObject &o, Document &doc, QString *err) {
     doc.w = o["w"].toInt(1920); doc.h = o["h"].toInt(1080);
     doc.rootId = o["root"].toString();
     doc.generation = o["generation"].toInt(0);
+    doc.storageDefault = o["storage"].toString("lossless");
     doc.symbols.clear();
     for (auto v : o["symbols"].toArray()) doc.symbols.append(Symbol::fromJson(v.toObject()));
     if (!doc.root()) { if (err) *err = "root symbol missing"; return false; }
@@ -608,6 +615,146 @@ static void namesDeep(const QVector<Node> &nodes, QStringList &out) {
     for (auto &n : nodes) { out.append(n.name); namesDeep(n.children, out); }
 }
 QStringList nodeNames(const Symbol &sym) { QStringList o; namesDeep(sym.nodes, o); return o; }
+static bool pathDeep(QVector<Node> &nodes, const QString &nameOrId, QVector<Node *> &path) {
+    for (auto &n : nodes) {
+        path.append(&n);
+        if (n.name == nameOrId || n.id == nameOrId) return true;
+        if (pathDeep(n.children, nameOrId, path)) return true;
+        path.removeLast();
+    }
+    return false;
+}
+QVector<Node *> findNodePath(Symbol &sym, const QString &nameOrId) {
+    QVector<Node *> path;
+    if (!pathDeep(sym.nodes, nameOrId, path)) return {};
+    return path;
+}
+QVector<Node> *parentList(Symbol &sym, const QString &id, Node **parentGroup) {
+    auto path = findNodePath(sym, id);
+    if (path.isEmpty()) return nullptr;
+    if (parentGroup) *parentGroup = path.size() > 1 ? path[path.size() - 2] : nullptr;
+    return path.size() > 1 ? &path[path.size() - 2]->children : &sym.nodes;
+}
+QString effectiveStorage(const Document &doc, const Node &node) {
+    return node.storage == "inherit" ? doc.storageDefault : node.storage;
+}
+bool groupNodes(Symbol &sym, const QStringList &ids, const QString &name, QString *err,
+                QString *groupId) {
+    if (ids.isEmpty()) { if (err) *err = "nothing to group"; return false; }
+    QVector<int> idx;
+    for (auto &id : ids) {
+        auto path = findNodePath(sym, id);
+        if (path.isEmpty()) { if (err) *err = "no such layer: " + id; return false; }
+        if (path.size() > 1) {
+            if (err) *err = "already in a group — one level only; make a symbol for deeper structure";
+            return false;
+        }
+        if (path[0]->type == "group") {
+            if (err) *err = "groups cannot nest — make a symbol for deeper structure";
+            return false;
+        }
+        idx.append(int(path[0] - sym.nodes.data()));
+    }
+    std::sort(idx.begin(), idx.end());
+    idx.erase(std::unique(idx.begin(), idx.end()), idx.end());
+    Node g;
+    g.id = newId();
+    g.type = "group";
+    g.name = name.isEmpty() ? "group" : name;
+    for (int i : idx) g.children.append(sym.nodes[i]);
+    int insertAt = idx.last() - int(idx.size()) + 1;
+    for (int i = int(idx.size()) - 1; i >= 0; i--) sym.nodes.remove(idx[i]);
+    sym.nodes.insert(insertAt, g);
+    if (groupId) *groupId = g.id;
+    return true;
+}
+bool ungroupNode(Symbol &sym, const QString &id, QString *err) {
+    Node *parent = nullptr;
+    QVector<Node> *list = parentList(sym, id, &parent);
+    if (!list) { if (err) *err = "no such layer"; return false; }
+    int at = -1;
+    for (int i = 0; i < list->size(); i++) if ((*list)[i].id == id || (*list)[i].name == id) at = i;
+    if (at < 0 || (*list)[at].type != "group") { if (err) *err = "not a group"; return false; }
+    Node g = (*list)[at];
+    list->remove(at);
+    for (int i = 0; i < g.children.size(); i++) {
+        Node c = g.children[i];
+        QTransform xf = g.transform() * c.transform();
+        c.x = xf.dx(); c.y = xf.dy();
+        double sx = std::sqrt(xf.m11() * xf.m11() + xf.m12() * xf.m12());
+        double sy = std::sqrt(xf.m21() * xf.m21() + xf.m22() * xf.m22());
+        c.flipX = xf.determinant() < 0;
+        c.flipY = false;
+        c.scaleX = sx; c.scaleY = sy;
+        double rot = std::atan2(xf.m12(), xf.m11()) * 180.0 / M_PI;
+        c.rotation = c.flipX ? rot - 180.0 : rot;
+        c.opacity *= g.opacity;
+        c.visible = c.visible && g.visible;
+        if (c.blend == "normal") c.blend = g.blend;
+        if (c.exportMode == "inherit") c.exportMode = g.exportMode;
+        if (c.variantGroup.isEmpty()) { c.variantGroup = g.variantGroup; c.variantOption = g.variantOption; }
+        c.filters = g.filters + c.filters;
+        list->insert(at + i, c);
+    }
+    return true;
+}
+bool moveNode(Symbol &sym, const QString &id, const QString &parentGroupId, int index,
+              QString *err) {
+    auto path = findNodePath(sym, id);
+    if (path.isEmpty()) { if (err) *err = "no such layer"; return false; }
+    Node node = *path.last();
+    QVector<Node> *dst = &sym.nodes;
+    if (!parentGroupId.isEmpty()) {
+        Node *g = findNode(sym, parentGroupId);
+        if (!g || g->type != "group") { if (err) *err = "target is not a group"; return false; }
+        if (node.type == "group") {
+            if (err) *err = "groups cannot nest — make a symbol for deeper structure";
+            return false;
+        }
+        if (path.size() > 1 && path[path.size() - 2]->id == g->id) dst = &g->children;
+        else dst = &g->children;
+    }
+    QVector<Node> *src = parentList(sym, node.id);
+    int srcAt = -1;
+    for (int i = 0; i < src->size(); i++) if ((*src)[i].id == node.id) srcAt = i;
+    if (srcAt < 0) return false;
+    bool sameList = src == dst;
+    src->remove(srcAt);
+    // dst pointer may be invalidated if src removal shifted group in sym.nodes
+    if (!parentGroupId.isEmpty()) dst = &findNode(sym, parentGroupId)->children;
+    else dst = &sym.nodes;
+    int at = index;
+    if (sameList && srcAt < index) at--;
+    at = qBound(0, at, int(dst->size()));
+    dst->insert(at, node);
+    return true;
+}
+bool deleteNode(Symbol &sym, const QString &id) {
+    QVector<Node> *list = parentList(sym, id);
+    if (!list) return false;
+    for (int i = 0; i < list->size(); i++)
+        if ((*list)[i].id == id || (*list)[i].name == id) { list->remove(i); return true; }
+    return false;
+}
+static void reidDeep(Node &n) {
+    n.id = newId();
+    for (auto &c : n.children) reidDeep(c);
+}
+Node *duplicateNode(Symbol &sym, const QString &id) {
+    QVector<Node> *list = parentList(sym, id);
+    if (!list) return nullptr;
+    for (int i = 0; i < list->size(); i++) {
+        if ((*list)[i].id == id || (*list)[i].name == id) {
+            Node copy = (*list)[i];
+            reidDeep(copy);
+            copy.name += " copy";
+            copy.x += 16; copy.y += 16;
+            list->insert(i + 1, copy);
+            return &(*list)[i + 1];
+        }
+    }
+    return nullptr;
+}
 
 // ---- DAG / cycle ----
 static QStringList symbolRefs(const Symbol &s) {
@@ -700,6 +847,12 @@ QImage TileStore::get(const QString &hash) {
     int w = qFromLittleEndian<quint16>((const uchar *)payload.constData() + 64);
     int h = qFromLittleEndian<quint16>((const uchar *)payload.constData() + 66);
     uchar filter = payload.size() > 68 ? uchar(payload[68]) : 0;
+    if (filter == 2 || filter == 3) { // WebP lossless / lossy tile
+        QImage img = decodeImageBytes(payload.mid(69));
+        if (img.isNull() || img.width() != w || img.height() != h) return {};
+        cache[hash] = img;
+        return img;
+    }
     QByteArray comp = payload.mid(69);
     QByteArray raw(w * h * 4, 0);
     size_t n = ZSTD_decompress(raw.data(), raw.size(), comp.constData(), comp.size());
@@ -801,7 +954,8 @@ QImage composeRaster(Document &doc, const Node &node) {
     }
     return img;
 }
-Node importImageAsLayer(Document &doc, const QString &path, bool linked, QString *err) {
+Node importImageAsLayer(Document &doc, const QString &path, bool linked, QString *err,
+                        int fitW, int fitH) {
     QImage img = loadImageFile(path, err);
     Node n;
     n.id = newId();
@@ -813,10 +967,11 @@ Node importImageAsLayer(Document &doc, const QString &path, bool linked, QString
     n.sourceHash = fileSha256(path);
     n.linked = linked;
     // kit-bash placement: fit inside canvas, centred
-    double s = qMin(1.0, qMin(double(doc.w) / img.width(), double(doc.h) / img.height()));
+    int cw = fitW > 0 ? fitW : doc.w, ch = fitH > 0 ? fitH : doc.h;
+    double s = qMin(1.0, qMin(double(cw) / img.width(), double(ch) / img.height()));
     n.scaleX = n.scaleY = s;
-    n.x = (doc.w - img.width() * s) / 2;
-    n.y = (doc.h - img.height() * s) / 2;
+    n.x = (cw - img.width() * s) / 2;
+    n.y = (ch - img.height() * s) / 2;
     return n;
 }
 bool relinkLayer(Document &doc, Node &node, const QString &path, QString *err) {
@@ -978,6 +1133,7 @@ void collectItems(Document &doc, const Symbol &sym, const QTransform &base, doub
         } else if (node.type == "group") {
             if (!node.filters.isEmpty() || node.blend != "normal") {
                 Symbol tmp; tmp.w = sym.w; tmp.h = sym.h; tmp.nodes = node.children;
+                tmp.variantGroups = sym.variantGroups;
                 DrawItem it;
                 it.img = renderSymbolCpu(doc, tmp, 1.0, choices, frame);
                 it.xf = xf; it.filters = node.filters; it.blend = node.blend;
@@ -1105,28 +1261,148 @@ static bool writeRecord(QFile &f, const char *type, const QByteArray &payload, q
     if (written) *written += head.size() + payload.size() + 4;
     return true;
 }
-static QByteArray tilePayload(Document &doc, const QString &hash) {
-    QImage tile = doc.tiles.get(hash);
-    if (tile.isNull()) return {};
-    QByteArray raw = tileRaw(tile);
-    // PNG-style Sub filter (byte - byte 4 to the left): gradients -> near-zero
-    int stride = tile.width() * 4;
-    for (int y = 0; y < tile.height(); y++) {
+static QByteArray encodeWebPTile(const QImage &imgIn, int quality, bool lossless) {
+    QImage img = imgIn.convertToFormat(QImage::Format_RGBA8888);
+    auto enc = (WebPEncodeFn)webpSym(lossless ? "WebPEncodeLosslessRGBA" : "WebPEncodeRGBA");
+    auto fre = (WebPFreeFn)webpSym("WebPFree");
+    if (!enc) return {};
+    uint8_t *out = nullptr;
+    size_t n = enc(img.constBits(), img.width(), img.height(), img.bytesPerLine(),
+                   float(quality), &out);
+    if (!n || !out) return {};
+    QByteArray bytes((const char *)out, int(n));
+    if (fre) fre(out);
+    return bytes;
+}
+template <typename F>
+static void parallelFor(int n, F fn) {
+    if (n <= 0) return;
+    unsigned threads = std::thread::hardware_concurrency();
+    threads = qBound(1u, threads ? threads : 4u, 8u);
+    if (n < 4 || threads == 1) { for (int i = 0; i < n; i++) fn(i); return; }
+    std::atomic<int> next{0};
+    std::vector<std::thread> pool;
+    for (unsigned t = 0; t < threads; t++)
+        pool.emplace_back([&]() {
+            for (int i = next.fetch_add(1); i < n; i = next.fetch_add(1)) fn(i);
+        });
+    for (auto &th : pool) th.join();
+}
+// Lossy storage: encode+decode once, tile identity becomes decoded pixels.
+// Settled tiles (already stored at that quality) are never re-encoded.
+static bool convertLossyTiles(Document &doc, QString *err) {
+    struct Ref { Node *node; QString key, hash, quality; };
+    QVector<Ref> refs;
+    QMap<QString, QPair<QString, QImage>> jobs; // hash@quality -> (quality, image)
+    for (auto &sym : doc.symbols) {
+        std::function<void(QVector<Node> &)> walk = [&](QVector<Node> &nodes) {
+            for (auto &n : nodes) {
+                if (n.type == "raster") {
+                    QString q = effectiveStorage(doc, n);
+                    if (q == "photo95" || q == "photo90") {
+                        for (auto it = n.tiles.begin(); it != n.tiles.end(); ++it) {
+                            if (doc.tiles.settledLossy.contains(it.value() + "@" + q)) continue;
+                            refs.append({&n, it.key(), it.value(), q});
+                            QString jk = it.value() + "@" + q;
+                            if (!jobs.contains(jk)) jobs[jk] = {q, doc.tiles.get(it.value())};
+                        }
+                    }
+                }
+                walk(n.children);
+            }
+        };
+        walk(sym.nodes);
+    }
+    if (refs.isEmpty()) return true;
+    QStringList keys = jobs.keys();
+    QVector<QString> newHash(keys.size());
+    QVector<QImage> decoded(keys.size());
+    parallelFor(keys.size(), [&](int i) {
+        auto &job = jobs[keys[i]];
+        if (job.second.isNull()) return;
+        QByteArray bytes = encodeWebPTile(job.second, job.first == "photo95" ? 95 : 90, false);
+        if (bytes.isEmpty()) return;
+        decoded[i] = decodeImageBytes(bytes);
+        if (!decoded[i].isNull()) {
+            QByteArray head = QString("%1x%2:").arg(decoded[i].width()).arg(decoded[i].height()).toLatin1();
+            newHash[i] = sha256Hex(head + tileRaw(decoded[i]));
+        }
+    });
+    QMap<QString, QString> remap;
+    for (int i = 0; i < keys.size(); i++) {
+        if (newHash[i].isEmpty()) {
+            if (err) *err = "libwebp unavailable for lossy storage";
+            return false;
+        }
+        remap[keys[i]] = newHash[i];
+        doc.tiles.cache[newHash[i]] = decoded[i];
+        doc.tiles.settledLossy.insert(newHash[i] + "@" + jobs[keys[i]].first);
+    }
+    for (auto &r : refs) r.node->tiles[r.key] = remap[r.hash + "@" + r.quality];
+    return true;
+}
+struct TileJob {
+    QString hash, quality; // lossless|photo95|photo90
+    QImage img;
+    QString oldPath;
+    qint64 oldOffset = -1, oldLen = 0;
+};
+static QByteArray tilePayloadFor(const TileJob &job, int effort) {
+    QByteArray verbatim;
+    if (job.oldOffset >= 0) {
+        QFile f(job.oldPath);
+        if (f.open(QIODevice::ReadOnly) && f.seek(job.oldOffset))
+            verbatim = f.read(job.oldLen);
+        if (verbatim.size() != job.oldLen) verbatim.clear();
+    }
+    // Unedited tiles keep their exact stored bytes. Lossy always (re-encode
+    // would generation-loss); lossless unless compacting. Compact only
+    // re-encodes zstd tiles (stronger zstd / WebP try, keep smaller):
+    // WebP tiles re-encode to identical bytes with the simple API, and
+    // measured compact gain on them was zero at ~40 s VM cost.
+    if (!verbatim.isEmpty() && (job.quality != "lossless" || effort == 0 ||
+                                (verbatim.size() > 68 && uchar(verbatim[68]) != 1)))
+        return verbatim;
+    if (job.img.isNull()) return verbatim;
+    QByteArray best;
+    auto wrap = [&](uchar codec, const QByteArray &comp) {
+        QByteArray payload;
+        payload.append(job.hash.toLatin1());
+        char buf[2];
+        qToLittleEndian<quint16>(job.img.width(), buf); payload.append(buf, 2);
+        qToLittleEndian<quint16>(job.img.height(), buf); payload.append(buf, 2);
+        payload.append(char(codec));
+        payload.append(comp);
+        return payload;
+    };
+    if (job.quality == "photo95" || job.quality == "photo90") {
+        QByteArray webp = encodeWebPTile(job.img, job.quality == "photo95" ? 95 : 90, false);
+        if (!webp.isEmpty()) return wrap(3, webp);
+        // no libwebp: fall through to lossless encoding of decoded pixels
+    }
+    QByteArray raw = tileRaw(job.img);
+    int stride = job.img.width() * 4;
+    for (int y = 0; y < job.img.height(); y++) {
         uchar *row = (uchar *)raw.data() + y * stride;
         for (int i = stride - 1; i >= 4; i--) row[i] -= row[i - 4];
     }
     QByteArray comp(ZSTD_compressBound(raw.size()), 0);
-    size_t n = ZSTD_compress(comp.data(), comp.size(), raw.constData(), raw.size(), 5);
-    if (ZSTD_isError(n)) return {};
-    comp.resize(int(n));
-    QByteArray payload;
-    payload.append(hash.toLatin1());
-    char buf[2];
-    qToLittleEndian<quint16>(tile.width(), buf); payload.append(buf, 2);
-    qToLittleEndian<quint16>(tile.height(), buf); payload.append(buf, 2);
-    payload.append(char(1)); // filter: 1 = Sub
-    payload.append(comp);
-    return payload;
+    size_t n = ZSTD_compress(comp.data(), comp.size(), raw.constData(), raw.size(),
+                             effort ? 10 : 5);
+    if (!ZSTD_isError(n)) {
+        comp.resize(int(n));
+        best = wrap(1, comp);
+    }
+    // WebP lossless wins on photo tiles, loses/slow on flat: only try when
+    // zstd ratio is poor.
+    if (best.size() > 32768) {
+        QByteArray webp = encodeWebPTile(job.img, 100, true);
+        if (!webp.isEmpty() && (best.isEmpty() || webp.size() + 69 < best.size()))
+            best = wrap(2, webp);
+    }
+    if (!verbatim.isEmpty() && (best.isEmpty() || verbatim.size() <= best.size()))
+        return verbatim;
+    return best;
 }
 static QByteArray makePreview(Document &doc) {
     const Symbol *root = doc.root();
@@ -1177,34 +1453,70 @@ static void resolveTempTiles(Document &doc) {
     };
     for (auto &sym : doc.symbols) walk(sym.nodes);
 }
-bool saveDocument(Document &doc, const QString &path, bool forceFull, QString *err, qint64 *bytesWritten) {
+bool saveDocument(Document &doc, const QString &path, bool forceFull, QString *err,
+                  qint64 *bytesWritten, int effort) {
     if (bytesWritten) *bytesWritten = 0;
     resolveTempTiles(doc);
+    if (!convertLossyTiles(doc, err)) return false;
     doc.generation++;
     QSet<QString> referenced = doc.referencedTiles();
     bool append = !forceFull && doc.filePath == path && QFile::exists(path) &&
                   !doc.tiles.inFile.isEmpty();
+    // tile -> storage quality (lossless dominates a shared tile)
+    QMap<QString, QString> quality;
+    for (auto &sym : doc.symbols) {
+        std::function<void(const QVector<Node> &)> walk = [&](const QVector<Node> &nodes) {
+            for (auto &n : nodes) {
+                QString q = n.type == "raster" ? effectiveStorage(doc, n) : QString("lossless");
+                for (auto &h : n.tiles)
+                    if (!quality.contains(h) || q == "lossless") quality[h] = q;
+                for (auto &h : n.maskTiles) quality[h] = "lossless";
+                walk(n.children);
+            }
+        };
+        walk(sym.nodes);
+    }
+    QVector<TileJob> jobs;
+    for (auto &hash : referenced) {
+        if (append && doc.tiles.inFile.contains(hash)) continue;
+        TileJob job;
+        job.hash = hash;
+        job.quality = quality.value(hash, "lossless");
+        job.img = doc.tiles.get(hash); // serial prefetch; encode parallel below
+        auto off = doc.tiles.fileOffsets.find(hash);
+        if (off != doc.tiles.fileOffsets.end()) {
+            job.oldPath = doc.tiles.filePath;
+            job.oldOffset = off->first;
+            job.oldLen = off->second;
+        }
+        jobs.append(job);
+    }
+    QVector<QByteArray> payloads(jobs.size());
+    parallelFor(jobs.size(), [&](int i) { payloads[i] = tilePayloadFor(jobs[i], effort); });
+    for (int i = 0; i < jobs.size(); i++)
+        if (payloads[i].isEmpty()) { if (err) *err = "tile encode failed"; return false; }
     QByteArray preview = makePreview(doc);
     QByteArray mani = QJsonDocument(doc.manifest()).toJson(QJsonDocument::Compact);
+    auto writeTiles = [&](QFile &f) {
+        for (int i = 0; i < jobs.size(); i++) {
+            qint64 payloadPos = f.pos() + 8;
+            if (!writeRecord(f, "TILE", payloads[i], bytesWritten)) return false;
+            doc.tiles.fileOffsets[jobs[i].hash] = {payloadPos, payloads[i].size()};
+            doc.tiles.inFile.insert(jobs[i].hash);
+        }
+        return true;
+    };
     if (append) {
         QFile f(path);
         if (!f.open(QIODevice::Append)) { if (err) *err = "cannot append " + path; return false; }
-        for (auto &hash : referenced) {
-            if (doc.tiles.inFile.contains(hash)) continue;
-            QByteArray payload = tilePayload(doc, hash);
-            if (payload.isEmpty() || !writeRecord(f, "TILE", payload, bytesWritten)) {
-                if (err) *err = "tile write failed";
-                return false;
-            }
-            doc.tiles.inFile.insert(hash);
-        }
+        f.seek(f.size());
+        if (!writeTiles(f)) { if (err) *err = "tile write failed"; return false; }
         if (!preview.isEmpty()) writeRecord(f, "PREV", preview, bytesWritten);
         if (!writeRecord(f, "MANI", mani, bytesWritten)) {
             if (err) *err = "manifest write failed";
             return false;
         }
         f.flush();
-        // refresh offsets for newly appended tiles lazily on next load; keep cache warm
         doc.filePath = path;
         doc.tiles.filePath = path;
         return true;
@@ -1215,13 +1527,9 @@ bool saveDocument(Document &doc, const QString &path, bool forceFull, QString *e
         if (!f.open(QIODevice::WriteOnly)) { if (err) *err = "cannot write " + tmp; return false; }
         f.write(MAGIC, 8);
         if (bytesWritten) *bytesWritten += 8;
-        for (auto &hash : referenced) {
-            QByteArray payload = tilePayload(doc, hash);
-            if (payload.isEmpty() || !writeRecord(f, "TILE", payload, bytesWritten)) {
-                if (err) *err = "tile write failed";
-                return false;
-            }
-        }
+        doc.tiles.fileOffsets.clear();
+        doc.tiles.inFile.clear();
+        if (!writeTiles(f)) { if (err) *err = "tile write failed"; return false; }
         if (!preview.isEmpty()) writeRecord(f, "PREV", preview, bytesWritten);
         if (!writeRecord(f, "MANI", mani, bytesWritten)) {
             if (err) *err = "manifest write failed";
@@ -1233,20 +1541,13 @@ bool saveDocument(Document &doc, const QString &path, bool forceFull, QString *e
     if (!QFile::rename(tmp, path)) { if (err) *err = "rename failed: " + path; return false; }
     doc.filePath = path;
     doc.tiles.filePath = path;
-    doc.tiles.inFile = referenced;
-    // rescan offsets so lazy tile reads work after cache clear
-    Document probe;
-    QString perr;
-    if (loadDocument(path, probe, &perr)) {
-        doc.tiles.fileOffsets = probe.tiles.fileOffsets;
-        doc.tiles.inFile = probe.tiles.inFile;
-    }
     return true;
 }
 struct ScanResult {
     QByteArray manifest;
     QByteArray preview;
     QHash<QString, QPair<qint64, qint64>> tileOffsets;
+    QHash<QString, int> tileCodecs;
     int generations = 0;
 };
 static bool scanPack(const QString &path, ScanResult &out, QString *err, bool previewOnly = false) {
@@ -1266,7 +1567,12 @@ static bool scanPack(const QString &path, ScanResult &out, QString *err, bool pr
         if (type == "TILE" && len >= 68) {
             if (!previewOnly) {
                 QByteArray hashBytes = f.read(64);
-                out.tileOffsets[QString::fromLatin1(hashBytes)] = {payloadPos, len};
+                QString hash = QString::fromLatin1(hashBytes);
+                out.tileOffsets[hash] = {payloadPos, len};
+                if (len > 68 && f.seek(payloadPos + 68)) {
+                    QByteArray c = f.read(1);
+                    if (!c.isEmpty()) out.tileCodecs[hash] = uchar(c[0]);
+                }
             }
             f.seek(payloadPos + len + 4);
         } else if (type == "MANI" || type == "PREV") {
@@ -1297,6 +1603,19 @@ bool loadDocument(const QString &path, Document &doc, QString *err) {
     doc.tiles.inFile.clear();
     for (auto it = scan.tileOffsets.begin(); it != scan.tileOffsets.end(); ++it)
         doc.tiles.inFile.insert(it.key());
+    for (auto &sym : doc.symbols) {
+        std::function<void(const QVector<Node> &)> walk = [&](const QVector<Node> &nodes) {
+            for (auto &n : nodes) {
+                if (n.type == "raster") {
+                    QString q = effectiveStorage(doc, n);
+                    if (q == "photo95" || q == "photo90")
+                        for (auto &h : n.tiles) doc.tiles.settledLossy.insert(h + "@" + q);
+                }
+                walk(n.children);
+            }
+        };
+        walk(sym.nodes);
+    }
     // linked sources changed on disk -> re-import, keep node props
     for (auto &sym : doc.symbols) {
         std::function<void(QVector<Node> &)> walk = [&](QVector<Node> &nodes) {
@@ -1338,7 +1657,7 @@ QJsonObject inspectDocument(const QString &path, QString *err) {
     Document doc;
     if (!loadDocument(path, doc, err)) return {};
     ScanResult scan;
-    scanPack(path, scan, nullptr, true);
+    scanPack(path, scan, nullptr);
     QImage preview = decodeImageBytes(previewPayloadBytes(scan.preview, nullptr));
     int nodes = 0, layers = 0;
     for (auto &s : doc.symbols) {
@@ -1348,7 +1667,17 @@ QJsonObject inspectDocument(const QString &path, QString *err) {
         walk(s.nodes);
     }
     const Symbol *root = doc.root();
+    QJsonObject codecs;
+    {
+        QMap<QString, int> counts;
+        for (auto it = scan.tileCodecs.begin(); it != scan.tileCodecs.end(); ++it) {
+            QString name = it.value() == 2 ? "webp_lossless" : it.value() == 3 ? "webp_lossy" : "zstd";
+            counts[name]++;
+        }
+        for (auto it = counts.begin(); it != counts.end(); ++it) codecs[it.key()] = it.value();
+    }
     return {{"name", doc.name}, {"width", doc.w}, {"height", doc.h},
+            {"storage_default", doc.storageDefault}, {"tile_codecs", codecs},
             {"symbols", int(doc.symbols.size())}, {"nodes", nodes},
             {"layer_count", layers},
             {"root_layers", root ? nodeNames(*root).size() : 0},
@@ -1418,25 +1747,38 @@ bool exportSeparate(Document &doc, const QString &outDir, QString *err, QJsonObj
     struct Unit { QString name; QVector<Node> nodes; QString variantGroup, variantOption; int z; };
     QVector<Unit> units;
     QVector<Node> flatAccum;
-    int flatZ = 0;
+    int flatZ = 0, z = 0;
     auto flushFlat = [&]() {
         if (!flatAccum.isEmpty()) {
             units.append({root->name, flatAccum, {}, {}, flatZ});
             flatAccum.clear();
         }
     };
-    int z = 0;
-    for (auto &node : root->nodes) {
-        if (node.exportMode == "omit" || node.type == "marker") { z++; continue; }
-        if (node.exportMode == "data") { z++; continue; }
-        if (node.exportMode == "separate") {
-            units.append({node.name, {node}, node.variantGroup, node.variantOption, z});
-        } else { // inherit / flatten: merge into parent unit
-            if (flatAccum.isEmpty()) flatZ = z;
-            flatAccum.append(node);
-        }
-        z++;
-    }
+    // effective mode: node mode, else inherited; root default = flatten.
+    // separate = whole subtree one unit; flatten = merge all into parent unit;
+    // inherit group recurses so separate children still split out.
+    std::function<void(const QVector<Node> &, const QString &)> walk =
+        [&](const QVector<Node> &nodes, const QString &inherited) {
+            for (auto &node : nodes) {
+                int myZ = z++;
+                if (node.type == "marker") continue;
+                QString mode = node.exportMode == "inherit" ? inherited : node.exportMode;
+                if (mode == "omit" || mode == "data") continue;
+                if (mode == "separate") {
+                    flushFlat();
+                    units.append({node.name, {node}, node.variantGroup, node.variantOption, myZ});
+                } else if (node.type == "group" && node.exportMode == "inherit" &&
+                           node.filters.isEmpty() && node.blend == "normal" &&
+                           node.opacity == 1.0 && node.variantGroup.isEmpty() &&
+                           node.transform().isIdentity()) {
+                    walk(node.children, inherited);
+                } else {
+                    if (flatAccum.isEmpty()) flatZ = myZ;
+                    flatAccum.append(node);
+                }
+            }
+        };
+    walk(root->nodes, "flatten");
     flushFlat();
     std::sort(units.begin(), units.end(), [](const Unit &a, const Unit &b) { return a.z < b.z; });
 
@@ -1447,7 +1789,9 @@ bool exportSeparate(Document &doc, const QString &outDir, QString *err, QJsonObj
         tmp.variantGroups = root->variantGroups;
         tmp.nodes = u.nodes;
         for (auto &n : tmp.nodes) n.exportMode = "inherit";
-        QImage img = renderSymbolCpu(doc, tmp);
+        QMap<QString, QString> choices;
+        if (!u.variantGroup.isEmpty()) choices[u.variantGroup] = u.variantOption;
+        QImage img = renderSymbolCpu(doc, tmp, 1.0, choices);
         QRect bbox = alphaBBox(img);
         if (bbox.isEmpty()) bbox = {0, 0, 1, 1};
         QImage trimmed = img.copy(bbox);
@@ -1518,6 +1862,65 @@ QJsonObject stampExportJson(Document &doc) {
         walk(sym.nodes);
     }
     return {{"stamps", stamps}};
+}
+
+// ---- workspace / session (QSettings, never in the .ppaint) ----
+QJsonObject Workspace::toJson() const {
+    QJsonObject o{{"zoom", zoom}, {"pan", QJsonArray{panX, panY}}, {"fitted", fitted},
+                  {"selected", selectedId}, {"tool", tool}, {"brush", brushSize},
+                  {"color", color}, {"markers", markers}, {"clip", clipName},
+                  {"clip_frame", clipFrame}, {"folded", QJsonArray::fromStringList(folded)}};
+    QJsonObject vc;
+    for (auto it = variantChoices.begin(); it != variantChoices.end(); ++it) vc[it.key()] = it.value();
+    o["variant_choices"] = vc;
+    return o;
+}
+Workspace Workspace::fromJson(const QJsonObject &o) {
+    Workspace ws;
+    ws.zoom = o["zoom"].toDouble(1);
+    QJsonArray pan = o["pan"].toArray();
+    if (pan.size() == 2) { ws.panX = pan[0].toDouble(); ws.panY = pan[1].toDouble(); }
+    ws.fitted = o["fitted"].toBool(false);
+    ws.selectedId = o["selected"].toString();
+    ws.tool = o["tool"].toString("move");
+    ws.brushSize = o["brush"].toDouble(24);
+    ws.color = o["color"].toString("#1e1e1e");
+    ws.markers = o["markers"].toBool(true);
+    ws.clipName = o["clip"].toString();
+    ws.clipFrame = o["clip_frame"].toInt(0);
+    for (auto v : o["folded"].toArray()) ws.folded.append(v.toString());
+    QJsonObject vc = o["variant_choices"].toObject();
+    for (auto it = vc.begin(); it != vc.end(); ++it) ws.variantChoices[it.key()] = it.value().toString();
+    return ws;
+}
+QString workspaceKey(const QString &filePath, const QString &symbolId) {
+    QString abs = QFileInfo(filePath).absoluteFilePath();
+    return sha256Hex((abs + "|" + symbolId).toUtf8()).left(32);
+}
+bool saveWorkspace(const QString &key, const Workspace &ws) {
+    QSettings st;
+    st.setValue("workspace/" + key,
+                QString::fromUtf8(QJsonDocument(ws.toJson()).toJson(QJsonDocument::Compact)));
+    st.sync();
+    return st.status() == QSettings::NoError;
+}
+bool loadWorkspace(const QString &key, Workspace &ws) {
+    QSettings st;
+    QString v = st.value("workspace/" + key).toString();
+    if (v.isEmpty()) return false;
+    ws = Workspace::fromJson(QJsonDocument::fromJson(v.toUtf8()).object());
+    return true;
+}
+void saveSessionTabs(const QStringList &entries, int current) {
+    QSettings st;
+    st.setValue("session/tabs", entries);
+    st.setValue("session/current", current);
+    st.sync();
+}
+QStringList loadSessionTabs(int *current) {
+    QSettings st;
+    if (current) *current = st.value("session/current", 0).toInt();
+    return st.value("session/tabs").toStringList();
 }
 
 } // namespace pp

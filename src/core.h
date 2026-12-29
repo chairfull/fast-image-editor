@@ -63,6 +63,7 @@ struct Node {
     double opacity = 1.0;
     QString blend = "normal";
     QString exportMode = "inherit"; // inherit|separate|flatten|omit|data
+    QString storage = "inherit"; // inherit|lossless|photo95|photo90 (raster tiles)
     QStringList tags;
     double x = 0, y = 0, scaleX = 1, scaleY = 1, rotation = 0;
     bool flipX = false, flipY = false;
@@ -107,6 +108,7 @@ struct TileStore {
     QHash<QString, QImage> cache;
     QHash<QString, QPair<qint64, qint64>> fileOffsets; // hash -> (payload offset, payload len)
     QSet<QString> inFile;
+    QSet<QString> settledLossy; // "hash@quality": record already lossy-encoded at that quality
     QString filePath;
     QImage get(const QString &hash);
     QString put(const QImage &tile); // returns hash
@@ -120,6 +122,7 @@ struct Document {
     QString rootId;
     QVector<Symbol> symbols;
     TileStore tiles;
+    QString storageDefault = "lossless"; // lossless|photo95|photo90
     QString filePath;
     int generation = 0;
     Symbol *symbol(const QString &id);
@@ -136,13 +139,26 @@ Document makeDocument(const QString &name, int w, int h);
 Node *findNode(Symbol &sym, const QString &nameOrId);
 Node *findNodeDeep(QVector<Node> &nodes, const QString &nameOrId);
 QStringList nodeNames(const Symbol &sym);
+// path root->node (inclusive), empty if absent
+QVector<Node *> findNodePath(Symbol &sym, const QString &nameOrId);
+QVector<Node> *parentList(Symbol &sym, const QString &id, Node **parentGroup = nullptr);
+QString effectiveStorage(const Document &doc, const Node &node);
+// one nesting level: group children are flat; deeper structure = symbol
+bool groupNodes(Symbol &sym, const QStringList &ids, const QString &name, QString *err,
+                QString *groupId = nullptr);
+bool ungroupNode(Symbol &sym, const QString &id, QString *err);
+bool moveNode(Symbol &sym, const QString &id, const QString &parentGroupId, int index,
+              QString *err);
+bool deleteNode(Symbol &sym, const QString &id);
+Node *duplicateNode(Symbol &sym, const QString &id); // sibling copy, nullptr if absent
 
 // cycle check: may parentSymbol contain an instance/stamp of targetSymbol?
 bool canContain(const Document &doc, const QString &parentId, const QString &targetId, QString *cyclePath);
 bool validateDag(const Document &doc, QString *err);
 
 // kit-bash
-Node importImageAsLayer(Document &doc, const QString &path, bool linked, QString *err);
+Node importImageAsLayer(Document &doc, const QString &path, bool linked, QString *err,
+                        int fitW = 0, int fitH = 0);
 bool relinkLayer(Document &doc, Node &node, const QString &path, QString *err);
 void sliceIntoTiles(Document &doc, Node &node, const QImage &img);
 QImage composeRaster(Document &doc, const Node &node); // bbox image, mask applied; offset via rasterOffset
@@ -170,7 +186,9 @@ QImage renderNodeCpu(Document &doc, const Symbol &parent, const Node &node, QSiz
 QPainter::CompositionMode blendMode(const QString &blend);
 
 // format (.ppaint append-only pack)
-bool saveDocument(Document &doc, const QString &path, bool forceFull, QString *err, qint64 *bytesWritten = nullptr);
+// effort 1 = compact: stronger lossless re-encode, keep smaller; lossy tiles copied verbatim
+bool saveDocument(Document &doc, const QString &path, bool forceFull, QString *err,
+                  qint64 *bytesWritten = nullptr, int effort = 0);
 bool loadDocument(const QString &path, Document &doc, QString *err);
 bool extractPreview(const QString &path, const QString &outPath, QString *err, qint64 *previewBytes = nullptr);
 QJsonObject inspectDocument(const QString &path, QString *err);
@@ -181,5 +199,28 @@ bool exportFlatten(Document &doc, const QString &outPath, QString *err);
 bool exportSeparate(Document &doc, const QString &outDir, QString *err, QJsonObject *manifestOut = nullptr);
 QJsonObject stampExportJson(Document &doc);
 QPointF documentOrigin(Document &doc);
+
+// per-tab workspace, persisted outside the .ppaint (QSettings)
+struct Workspace {
+    double zoom = 1;
+    double panX = 40, panY = 40;
+    bool fitted = false;
+    QString selectedId;
+    QString tool = "move";
+    double brushSize = 24;
+    QString color = "#1e1e1e";
+    bool markers = true;
+    QMap<QString, QString> variantChoices;
+    QString clipName;
+    int clipFrame = 0;
+    QStringList folded; // group ids
+    QJsonObject toJson() const;
+    static Workspace fromJson(const QJsonObject &o);
+};
+QString workspaceKey(const QString &filePath, const QString &symbolId);
+bool saveWorkspace(const QString &key, const Workspace &ws);
+bool loadWorkspace(const QString &key, Workspace &ws);
+void saveSessionTabs(const QStringList &entries, int current); // "path\tsymbolId"
+QStringList loadSessionTabs(int *current = nullptr);
 
 } // namespace pp

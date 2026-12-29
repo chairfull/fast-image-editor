@@ -7,6 +7,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <cstdio>
+#include <functional>
 #include "core.h"
 #include "gui.h"
 
@@ -146,6 +147,7 @@ int main(int argc, char **argv) {
                            "export", "export-separate", "export-stamps", "preview",
                            "extract-preview", "inspect", "unpack", "compact", "relink",
                            "transform", "duplicate", "crop", "add-mask", "bench-edit",
+                           "group", "ungroup", "move", "delete", "set-storage", "workspace",
                            "layers", "help", "--help"};
     bool isCli = cliCmds.contains(cmd);
     if (isCli && qEnvironmentVariableIsEmpty("DISPLAY"))
@@ -156,6 +158,7 @@ int main(int argc, char **argv) {
     if (!isCli || cmd == "bench-edit") appPtr = new QApplication(argc, argv);
     else appPtr = new QCoreApplication(argc, argv);
     QCoreApplication::setApplicationName("photon-paint");
+    QCoreApplication::setOrganizationName("photon-paint");
     Q_UNUSED(appPtr);
 
     if (!isCli) {
@@ -166,6 +169,7 @@ int main(int argc, char **argv) {
         opts.kitbash = a.has("kitbash");
         if (a.has("kitbash") && !a.get("kitbash").isEmpty()) opts.files.prepend(a.get("kitbash"));
         opts.screenshot = a.get("screenshot");
+        opts.openSymbol = a.get("symbol");
         opts.benchBoot = a.has("bench-boot");
         if (opts.benchBoot && !a.get("bench-boot").isEmpty()) opts.files.prepend(a.get("bench-boot"));
         if (a.has("add-layer")) {
@@ -193,6 +197,10 @@ int main(int argc, char **argv) {
                " add-mask DOC --layer L img [--invert]\n"
                " export DOC out.png|out.webp | export-separate DOC dir | export-stamps DOC [out.json]\n"
                " preview DOC out.png | extract-preview DOC out.png | inspect DOC | unpack DOC dir\n"
+               " group DOC --layers a,b [--name G] | ungroup DOC --layer G\n"
+               " move DOC --layer L [--group GROUP|--top] --index N | delete DOC --layer L\n"
+               " set-storage DOC [--layer L] --mode lossless|photo95|photo90|inherit (no layer = doc default)\n"
+               " workspace DOC [--symbol S] [--set zoom=2,tool=brush,markers=1] (per-tab, outside .ppaint)\n"
                " compact DOC | layers DOC | bench-edit DOC\n");
         return 0;
     }
@@ -236,13 +244,49 @@ int main(int argc, char **argv) {
     Symbol *root = doc.root();
 
     if (cmd == "layers") {
+        Symbol *sym = targetSymbol(doc, a);
         QJsonArray arr;
-        for (auto &n : root->nodes)
-            arr.append(QJsonObject{{"name", n.name}, {"type", n.type},
-                                   {"export", n.exportMode}, {"visible", n.visible},
-                                   {"x", n.x}, {"y", n.y}, {"scale", n.scaleX},
-                                   {"filters", int(n.filters.size())}});
-        printJson({{"layers", arr}});
+        std::function<void(const QVector<Node> &, int, const QString &)> walk =
+            [&](const QVector<Node> &nodes, int depth, const QString &parent) {
+                for (auto &n : nodes) {
+                    arr.append(QJsonObject{{"name", n.name}, {"id", n.id}, {"type", n.type},
+                                           {"export", n.exportMode}, {"visible", n.visible},
+                                           {"x", n.x}, {"y", n.y}, {"scale", n.scaleX},
+                                           {"depth", depth}, {"parent", parent},
+                                           {"storage", n.storage},
+                                           {"storage_effective", effectiveStorage(doc, n)},
+                                           {"variant_group", n.variantGroup},
+                                           {"variant_option", n.variantOption},
+                                           {"filters", int(n.filters.size())}});
+                    walk(n.children, depth + 1, n.name);
+                }
+            };
+        walk(sym->nodes, 0, "");
+        printJson({{"layers", arr}, {"storage_default", doc.storageDefault}});
+        return 0;
+    }
+    if (cmd == "workspace") {
+        Symbol *sym = targetSymbol(doc, a, "symbol");
+        if (!sym) return fail("no such symbol");
+        QString key = workspaceKey(path, sym->id);
+        Workspace ws;
+        loadWorkspace(key, ws);
+        if (a.has("set")) {
+            for (auto &kv : a.get("set").split(',', Qt::SkipEmptyParts)) {
+                auto parts = kv.split('=');
+                if (parts.size() != 2) continue;
+                if (parts[0] == "zoom") { ws.zoom = parts[1].toDouble(); ws.fitted = true; }
+                else if (parts[0] == "tool") ws.tool = parts[1];
+                else if (parts[0] == "brush") ws.brushSize = parts[1].toDouble();
+                else if (parts[0] == "color") ws.color = parts[1];
+                else if (parts[0] == "markers") ws.markers = parts[1] != "0";
+                else if (parts[0] == "selected") ws.selectedId = parts[1];
+                else if (parts[0] == "clip") ws.clipName = parts[1];
+                else if (parts[0] == "folded") ws.folded = parts[1].split(';', Qt::SkipEmptyParts);
+            }
+            if (!saveWorkspace(key, ws)) return fail("workspace save failed");
+        }
+        printJson({{"workspace", ws.toJson()}, {"symbol", sym->name}});
         return 0;
     }
     if (cmd == "export") {
@@ -278,7 +322,7 @@ int main(int argc, char **argv) {
     }
     if (cmd == "compact") {
         qint64 before = QFileInfo(path).size(), written = 0;
-        if (!saveDocument(doc, path, true, &err, &written)) return fail(err);
+        if (!saveDocument(doc, path, true, &err, &written, 1)) return fail(err);
         printJson({{"compacted", path}, {"before", before},
                    {"after", QFileInfo(path).size()}});
         return 0;
@@ -482,13 +526,82 @@ int main(int argc, char **argv) {
         Symbol *sym = targetSymbol(doc, a);
         Node *n = nodeArg(doc, a);
         if (!n) return fail("no such layer");
-        Node copy = *n;
-        copy.id = newId();
-        copy.name = n->name + " copy";
-        copy.x += 16; copy.y += 16;
-        sym->nodes.append(copy);
+        Node *copy = duplicateNode(*sym, n->id);
+        if (!copy) return fail("duplicate failed");
+        QString name = copy->name;
         if (!saveOrFail(doc, path)) return 1;
-        printJson({{"added", copy.name}});
+        printJson({{"added", name}});
+        return 0;
+    }
+    if (cmd == "group") {
+        Symbol *sym = targetSymbol(doc, a);
+        QStringList ids;
+        for (auto &name : a.get("layers").split(',', Qt::SkipEmptyParts)) {
+            Node *n = findNode(*sym, name.trimmed());
+            if (!n) return fail("no such layer: " + name);
+            ids.append(n->id);
+        }
+        QString gid;
+        if (!groupNodes(*sym, ids, a.get("name"), &err, &gid)) return fail(err);
+        if (!saveOrFail(doc, path)) return 1;
+        Node *g = findNode(*sym, gid);
+        printJson({{"group", g ? g->name : gid}, {"id", gid},
+                   {"children", g ? int(g->children.size()) : 0}});
+        return 0;
+    }
+    if (cmd == "ungroup") {
+        Symbol *sym = targetSymbol(doc, a);
+        Node *n = nodeArg(doc, a);
+        if (!n) return fail("no such layer");
+        if (!ungroupNode(*sym, n->id, &err)) return fail(err);
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"ungrouped", true}, {"layers", int(sym->nodes.size())}});
+        return 0;
+    }
+    if (cmd == "move") {
+        Symbol *sym = targetSymbol(doc, a);
+        Node *n = nodeArg(doc, a);
+        if (!n) return fail("no such layer");
+        QString parentId;
+        if (a.has("group")) {
+            Node *g = findNode(*sym, a.get("group"));
+            if (!g) return fail("no such group");
+            parentId = g->id;
+        }
+        int index = a.get("index", "9999").toInt();
+        if (!moveNode(*sym, n->id, parentId, index, &err)) return fail(err);
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"moved", n->name}});
+        return 0;
+    }
+    if (cmd == "delete") {
+        Symbol *sym = targetSymbol(doc, a);
+        Node *n = nodeArg(doc, a);
+        if (!n) return fail("no such layer");
+        QString name = n->name;
+        if (!deleteNode(*sym, n->id)) return fail("delete failed");
+        if (!saveOrFail(doc, path)) return 1;
+        printJson({{"deleted", name}});
+        return 0;
+    }
+    if (cmd == "set-storage") {
+        QString mode = a.get("mode");
+        if (!QStringList{"lossless", "photo95", "photo90", "inherit"}.contains(mode))
+            return fail("bad --mode " + mode);
+        if (a.has("layer") || a.has("node")) {
+            Node *n = nodeArg(doc, a);
+            if (!n) return fail("no such layer");
+            if (n->type != "raster") return fail("storage is per raster layer (or doc default)");
+            n->storage = mode;
+            if (!saveOrFail(doc, path)) return 1;
+            printJson({{"layer", n->name}, {"storage", n->storage},
+                       {"storage_effective", effectiveStorage(doc, *n)}});
+        } else {
+            if (mode == "inherit") return fail("doc default cannot be inherit");
+            doc.storageDefault = mode;
+            if (!saveOrFail(doc, path)) return 1;
+            printJson({{"storage_default", doc.storageDefault}});
+        }
         return 0;
     }
     if (cmd == "relink") {

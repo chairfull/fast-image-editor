@@ -9,6 +9,7 @@ struct GuiOptions {
     bool kitbash = false;
     QString addLayerDoc, addLayerImg;
     QString screenshot;
+    QString openSymbol;
     bool benchBoot = false;
     qint64 startMs = 0;
 };

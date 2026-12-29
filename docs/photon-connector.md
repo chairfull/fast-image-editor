@@ -9,11 +9,16 @@ Photon: cache result in `.photon.pack` keyed by path+mtime+size; regenerate on c
 Preview may be smaller than canvas; scale to hover box, never upscale past native.
 
 ## Open
-`photon-paint DOC.ppaint` — GUI open. Detach; do not wait.
+`photon-paint DOC.ppaint [DOC2.ppaint ...]` — GUI open, one tab per doc.
+`--symbol NAME` also opens that symbol in its own tab. Detach; do not wait.
+No args: previous session's tabs restore.
 Double-click via mime `application/x-photon-paint` (`packaging/photon-paint.xml`, `*.ppaint`, magic `PPAINT1`@0) + `packaging/photon-paint.desktop`.
 
 ## Kitbash selection
-`photon-paint --kitbash IMG...` — new doc, each selected image one layer, GUI.
+`photon-paint --kitbash IMG...` — new doc tab, each selected image one layer, GUI.
+Dropping images on the canvas kitbashes into the current tab (into the
+selected group if one is selected); dropping on the tab bar opens a new
+kitbash tab; dropping `.ppaint` files opens tabs.
 Order = argument order, first at bottom. Detach; do not wait.
 
 ## Add as layer

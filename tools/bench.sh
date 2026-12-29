@@ -338,6 +338,20 @@ if "photo" in ppaint_path:
                [sys.executable, "-c", wrapper])
     if compact_copy.is_file():
         size_row("file size", "photo — .ppaint after compact", compact_copy)
+    for mode in ("photo95", "photo90"):
+        store_copy = SCRATCH / f"photo_{mode}.ppaint"
+        shutil.copyfile(ppaint_path["photo"], store_copy)
+        def store_once(_p=None, mode=mode, store_copy=store_copy):
+            shutil.copyfile(ppaint_path["photo"], store_copy)
+            return ""
+        wrapper = ("import shutil,subprocess,sys;"
+                   f"shutil.copyfile({str(ppaint_path['photo'])!r},{str(store_copy)!r});"
+                   f"subprocess.run([{BIN!r},'set-storage',{str(store_copy)!r},'--mode',{mode!r}],check=True,capture_output=True);"
+                   f"sys.exit(subprocess.run([{BIN!r},'compact',{str(store_copy)!r}]).returncode)")
+        median_cmd("open+export", f"photo: set-storage {mode} + compact (incl. re-copy)",
+                   [sys.executable, "-c", wrapper])
+        if store_copy.is_file():
+            size_row("file size", f"photo — .ppaint {mode} storage (lossy tiles)", store_copy)
 
 # ------------------------------------------- timed: ORA proxy + PNG decode
 ORA_COMPOSITE = r"""

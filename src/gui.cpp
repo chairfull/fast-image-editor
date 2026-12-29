@@ -29,6 +29,12 @@
 #include <QSlider>
 #include <QStatusBar>
 #include <QTimer>
+#include <QTabWidget>
+#include <QTabBar>
+#include <QMenu>
+#include <QCloseEvent>
+#include <memory>
+#include <functional>
 #include <QToolBar>
 #include <QVBoxLayout>
 #include <QWheelEvent>
@@ -194,52 +200,174 @@ bool benchGpuFilter(const QImage &imgIn, const QVector<Filter> &filters,
 }
 
 // ---------------- GUI ----------------
+// Tabs: each tab views one symbol of a shared document session. Symbol tab
+// edits update parent tabs live; dirty/undo belong to the document session.
+// Per-tab workspace (zoom/pan/tool/brush/colour/markers/variant/clip/folds)
+// persists in QSettings keyed by file+symbol, never in the .ppaint.
 enum Tool { TMove, TBrush, TEraser, TFill, TPicker };
+static QString toolName(Tool t) {
+    return QStringList{"move", "brush", "eraser", "fill", "picker"}[t];
+}
+static Tool toolFromName(const QString &n) {
+    int i = QStringList{"move", "brush", "eraser", "fill", "picker"}.indexOf(n);
+    return i < 0 ? TMove : Tool(i);
+}
+struct Session {
+    Document doc;
+    QString path;
+    bool dirty = false;
+    QVector<QJsonObject> undoStack, redoStack;
+};
+struct Tab {
+    std::shared_ptr<Session> s;
+    QString symbolId;
+    Workspace ws;
+};
 class Canvas;
+class LayerList : public QListWidget {
+public:
+    std::function<void(const QStringList &, int, int)> onDrop; // ids, row, 0 above/1 on/2 below
+    explicit LayerList(QWidget *p) : QListWidget(p) {
+        setSelectionMode(QAbstractItemView::ExtendedSelection);
+        setDragEnabled(true);
+        setAcceptDrops(true);
+        setDragDropMode(QAbstractItemView::InternalMove);
+        setDefaultDropAction(Qt::MoveAction);
+    }
+protected:
+    void dropEvent(QDropEvent *e) override {
+        QStringList ids;
+        for (auto *item : selectedItems()) ids.append(item->data(Qt::UserRole).toString());
+        QListWidgetItem *target = itemAt(e->position().toPoint());
+        int targetRow = target ? row(target) : count() - 1;
+        int where = 2;
+        if (target) {
+            QRect r = visualItemRect(target);
+            int y = e->position().toPoint().y() - r.top();
+            where = y < r.height() / 3 ? 0 : y > 2 * r.height() / 3 ? 2 : 1;
+        }
+        e->acceptProposedAction();
+        if (onDrop && !ids.isEmpty()) onDrop(ids, targetRow, where);
+    }
+};
 class MainWin : public QMainWindow {
 public:
-    Document doc;
-    QString currentPath;
-    QString selected; // node name
+    QVector<Tab> tabs;
+    int cur = 0;
+    QString selected; // node id in current tab
     Tool tool = TMove;
     QColor color = QColor(30, 30, 30);
     double brushSize = 24;
     bool showMarkers = true;
     Canvas *canvas = nullptr;
-    QListWidget *layerList = nullptr, *filterList = nullptr;
+    QTabWidget *tabWidget = nullptr;
+    LayerList *layerList = nullptr;
+    QListWidget *filterList = nullptr;
     QComboBox *blendBox = nullptr, *exportBox = nullptr, *filterAddBox = nullptr;
-    QSlider *opacitySlider = nullptr;
+    QComboBox *storageBox = nullptr, *variantBox = nullptr, *clipBox = nullptr;
+    QSlider *opacitySlider = nullptr, *brushSlider = nullptr;
     QSlider *paramSliders[3] = {nullptr, nullptr, nullptr};
     QLabel *paramLabels[3] = {nullptr, nullptr, nullptr};
-    QVector<QJsonObject> undoStack, redoStack;
+    QCheckBox *markerCheck = nullptr;
+    QPushButton *colorBtn = nullptr;
+    QVector<QPushButton *> toolBtns;
+    QTimer *wsTimer = nullptr;
     GuiOptions opts;
     bool firstFrameDone = false;
-    explicit MainWin(const GuiOptions &o) : opts(o) {}
-    Symbol *rootSym() { return doc.root(); }
+    bool switching = false;
+    struct Row { QString id, parentId, type; int depth = 0; };
+    QVector<Row> rows;
+    explicit MainWin(const GuiOptions &o) : opts(o) {
+        wsTimer = new QTimer(this);
+        wsTimer->setSingleShot(true);
+        wsTimer->setInterval(400);
+        connect(wsTimer, &QTimer::timeout, this, [this]() { saveWs(tab()); });
+    }
+    Tab &tab() { return tabs[cur]; }
+    Session &session() { return *tab().s; }
+    Document &doc() { return session().doc; }
+    Symbol *viewSym() {
+        Symbol *s = doc().symbol(tab().symbolId);
+        if (!s) { tab().symbolId = doc().rootId; s = doc().root(); }
+        return s;
+    }
+    int viewW() { Symbol *s = viewSym(); return s ? s->w : doc().w; }
+    int viewH() { Symbol *s = viewSym(); return s ? s->h : doc().h; }
     Node *selectedNode() {
-        Symbol *r = rootSym();
-        return r ? findNode(*r, selected) : nullptr;
+        Symbol *s = viewSym();
+        return s && !selected.isEmpty() ? findNode(*s, selected) : nullptr;
+    }
+    QTransform selectedParentXf() {
+        QTransform xf;
+        auto path = findNodePath(*viewSym(), selected);
+        for (int i = 0; i + 1 < path.size(); i++) xf = xf * path[i]->transform();
+        return xf;
     }
     void snapshot() {
-        undoStack.append(doc.manifest());
-        if (undoStack.size() > 100) undoStack.removeFirst();
-        redoStack.clear();
+        session().undoStack.append(doc().manifest());
+        if (session().undoStack.size() > 100) session().undoStack.removeFirst();
+        session().redoStack.clear();
+        touch();
+    }
+    void touch() {
+        session().dirty = true;
+        refreshTabLabels();
     }
     void restore(const QJsonObject &m) {
-        TileStore keep = doc.tiles;
-        QString path = doc.filePath;
+        TileStore keep = doc().tiles;
+        QString path = doc().filePath;
         QString err;
         Document nd;
         if (Document::fromManifest(m, nd, &err)) {
             nd.tiles = keep;
             nd.filePath = path;
-            doc = nd;
+            doc() = nd;
         }
+        touch();
     }
+    QString tabTitle(const Tab &t) {
+        QString base = t.s->path.isEmpty() ? t.s->doc.name
+                                           : QFileInfo(t.s->path).completeBaseName();
+        if (t.symbolId != t.s->doc.rootId) {
+            const Symbol *s = t.s->doc.symbol(t.symbolId);
+            base += " / " + (s ? s->name : t.symbolId);
+        }
+        return (t.s->dirty ? "● " : "") + base;
+    }
+    void refreshTabLabels() {
+        if (!tabWidget) return;
+        for (int i = 0; i < tabs.size() && i < tabWidget->count(); i++)
+            tabWidget->setTabText(i, tabTitle(tabs[i]));
+        setWindowTitle("photon-paint — " + tabTitle(tab()));
+    }
+    void syncWsFromUi();
+    void applyWsToUi();
+    void saveWs(Tab &t) {
+        if (t.s->path.isEmpty()) return; // unsaved: workspace lives in the tab only
+        saveWorkspace(workspaceKey(t.s->path, t.symbolId), t.ws);
+    }
+    void wsChanged() { syncWsFromUi(); wsTimer->start(); }
     void refreshAll();
     void refreshLayers();
     void refreshFilters();
+    void refreshCombos();
     void setStatus(const QString &s) { statusBar()->showMessage(s); }
+    int addTab(std::shared_ptr<Session> s, const QString &symbolId, bool focus = true);
+    void openSymbolTab(const QString &symbolId);
+    void openFileTab(const QString &path);
+    void newKitbashTab(const QStringList &files);
+    void newUntitledTab();
+    bool closeTab(int index);
+    bool promptSaveSession(Session &s);
+    bool saveSession(Session &s, bool alwaysDialog);
+    void switchTab(int index, bool syncCurrent = true);
+    void groupSelected();
+    void ungroupSelected();
+    void dropLayers(const QStringList &ids, int row, int where);
+protected:
+    void closeEvent(QCloseEvent *e) override;
+    void keyPressEvent(QKeyEvent *e) override;
+    bool eventFilter(QObject *obj, QEvent *e) override;
 };
 
 class Canvas : public QOpenGLWidget, protected QOpenGLFunctions {
@@ -258,15 +386,34 @@ public:
     QPointF lastPos, dragStart;
     bool dragging = false, panning = false, painting = false;
     double startX = 0, startY = 0, startScale = 1, startRot = 0;
+    QTransform dragParentXf;
     explicit Canvas(MainWin *w) : win(w) {
         setAcceptDrops(true);
         setMouseTracking(true);
         setMinimumSize(480, 360);
+        setFocusPolicy(Qt::StrongFocus);
+    }
+    int frameForView() {
+        Symbol *s = win->viewSym();
+        if (!s || win->tab().ws.clipName.isEmpty()) return -1;
+        for (auto &c : s->clips) {
+            if (c.name != win->tab().ws.clipName) continue;
+            int len = qMax(1, c.end - c.start + 1), f = win->tab().ws.clipFrame;
+            if (c.mode == "once") f = qBound(0, f, len - 1);
+            else if (c.mode == "pingpong" && len > 1) {
+                int period = 2 * len - 2;
+                f = ((f % period) + period) % period;
+                if (f >= len) f = period - f;
+            } else f = ((f % len) + len) % len;
+            return c.start + f;
+        }
+        return -1;
     }
     void refreshItems() {
         items.clear(); markers.clear();
-        if (Symbol *r = win->rootSym())
-            collectItems(win->doc, *r, QTransform(), 1.0, {}, -1, 0, items, &markers);
+        if (Symbol *s = win->viewSym())
+            collectItems(win->doc(), *s, QTransform(), 1.0, win->tab().ws.variantChoices,
+                         frameForView(), 0, items, &markers);
         update();
     }
     void updateItemFilters(const QString &name, const QVector<Filter> &fs) {
@@ -275,10 +422,12 @@ public:
     }
     QPointF toCanvas(QPointF p) const { return (p - pan) / zoom; }
     void fit() {
-        if (!win->rootSym()) return;
-        zoom = qMin(double(width() - 32) / win->doc.w, double(height() - 32) / win->doc.h);
+        if (!win->viewSym() || width() < 50) return;
+        zoom = qMin(double(width() - 32) / win->viewW(), double(height() - 32) / win->viewH());
         if (zoom <= 0) zoom = 1;
-        pan = {(width() - win->doc.w * zoom) / 2, (height() - win->doc.h * zoom) / 2};
+        pan = {(width() - win->viewW() * zoom) / 2, (height() - win->viewH() * zoom) / 2};
+        win->tab().ws.fitted = true;
+        win->wsChanged();
         update();
     }
 protected:
@@ -325,13 +474,12 @@ protected:
         QTransform toNdc;
         toNdc.translate(-1, 1);
         toNdc.scale(2.0 / width(), -2.0 / height());
-        // checker canvas
         plain.bind();
         plain.setUniformValue("uChecker", 1);
         plain.setUniformValue("uOpacity", 1.0f);
         plain.setUniformValue("uMat", matFromTransform(toNdc) * matFromTransform(view));
         glDisable(GL_BLEND);
-        quad.draw(0, 0, win->doc.w, win->doc.h);
+        quad.draw(0, 0, win->viewW(), win->viewH());
         plain.setUniformValue("uChecker", 0);
         glEnable(GL_BLEND);
         for (auto &it : items) {
@@ -345,36 +493,26 @@ protected:
                     makeFbo(this, it.img.width(), it.img.height(), fboCache[1], fboTexCache[1]);
                     fboSize = it.img.size();
                 }
-                GLuint *fbo = fboCache, *fboTex = fboTexCache;
                 tex = gpuFilterChain(this, filterProg, quad, tex, it.img.width(), it.img.height(),
-                                     it.filters, fbo, fboTex);
+                                     it.filters, fboCache, fboTexCache);
                 glBindFramebuffer(GL_FRAMEBUFFER, defaultFramebufferObject());
                 glViewport(0, 0, width() * devicePixelRatio(), height() * devicePixelRatio());
                 plain.bind();
                 plain.setUniformValue("uChecker", 0);
-                // FBO textures are y-flipped vs uploaded images: flip V via transform
                 QTransform flip(1, 0, 0, -1, 0, it.img.height());
                 plain.setUniformValue("uMat", matFromTransform(toNdc) * matFromTransform(view) * matFromTransform(it.xf) * matFromTransform(flip));
-                glActiveTexture(GL_TEXTURE0);
-                glBindTexture(GL_TEXTURE_2D, tex);
-                plain.setUniformValue("uTex", 0);
-                plain.setUniformValue("uOpacity", float(it.opacity));
-                glEnable(GL_BLEND);
-                setBlend(it.blend);
-                quad.draw(0, 0, it.img.width(), it.img.height());
             } else {
                 plain.setUniformValue("uMat", matFromTransform(toNdc) * matFromTransform(view) * matFromTransform(it.xf));
-                glActiveTexture(GL_TEXTURE0);
-                glBindTexture(GL_TEXTURE_2D, tex);
-                plain.setUniformValue("uTex", 0);
-                plain.setUniformValue("uOpacity", float(it.opacity));
-                glEnable(GL_BLEND);
-                setBlend(it.blend);
-                quad.draw(0, 0, it.img.width(), it.img.height());
             }
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            plain.setUniformValue("uTex", 0);
+            plain.setUniformValue("uOpacity", float(it.opacity));
+            glEnable(GL_BLEND);
+            setBlend(it.blend);
+            quad.draw(0, 0, it.img.width(), it.img.height());
         }
         plain.release();
-        // overlay: markers + selection
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
         if (win->showMarkers) {
@@ -394,9 +532,14 @@ protected:
             }
         }
         if (Node *n = win->selectedNode()) {
-            if (n->type == "raster" && n->contentW > 0) {
-                QTransform xf = view * n->transform();
-                QPolygonF poly = xf.map(QPolygonF(QRectF(0, 0, n->contentW, n->contentH)));
+            QSize sz;
+            if (n->type == "raster") sz = {n->contentW, n->contentH};
+            else if (n->type == "instance" || n->type == "stamp") {
+                if (Symbol *t = win->doc().symbol(n->symbolId)) sz = {t->w, t->h};
+            }
+            if (sz.width() > 0) {
+                QTransform xf = view * win->selectedParentXf() * n->transform();
+                QPolygonF poly = xf.map(QPolygonF(QRectF(0, 0, sz.width(), sz.height())));
                 p.setPen(QPen(QColor(80, 200, 255), 1.5, Qt::DashLine));
                 p.setBrush(Qt::NoBrush);
                 p.drawPolygon(poly);
@@ -412,7 +555,7 @@ protected:
             }
         }
         win->setStatus(QString("%1x%2  %3%  %4ms")
-                           .arg(win->doc.w).arg(win->doc.h)
+                           .arg(win->viewW()).arg(win->viewH())
                            .arg(int(zoom * 100))
                            .arg(timer.nsecsElapsed() / 1e6, 0, 'f', 1));
     }
@@ -420,31 +563,63 @@ protected:
         if (b == "add") glBlendFunc(GL_SRC_ALPHA, GL_ONE);
         else if (b == "multiply") glBlendFunc(GL_DST_COLOR, GL_ZERO);
         else if (b == "screen") glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_COLOR);
-        else glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); // overlay etc: CPU export exact
+        else glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     }
     void wheelEvent(QWheelEvent *e) override {
         double f = e->angleDelta().y() > 0 ? 1.12 : 1 / 1.12;
         QPointF c = toCanvas(e->position());
         zoom = qBound(0.02, zoom * f, 32.0);
         pan = e->position() - c * zoom;
+        win->tab().ws.fitted = true;
+        win->wsChanged();
         update();
     }
-    Node *pickNode(QPointF canvasPos) {
-        Symbol *r = win->rootSym();
-        if (!r) return nullptr;
-        for (int i = r->nodes.size() - 1; i >= 0; i--) {
-            Node &n = r->nodes[i];
+    Node *pickDeep(QVector<Node> &nodes, const QTransform &parentXf, QPointF pos,
+                   QTransform &outParentXf) {
+        for (int i = nodes.size() - 1; i >= 0; i--) {
+            Node &n = nodes[i];
             if (!n.visible) continue;
+            QTransform xf = parentXf * n.transform();
+            if (n.type == "group") {
+                if (Node *hit = pickDeep(n.children, xf, pos, outParentXf)) return hit;
+                continue;
+            }
             bool ok = false;
-            QPointF local = n.transform().inverted(&ok).map(canvasPos);
-            if (!ok) continue;
-            if (n.type == "raster" && local.x() >= 0 && local.y() >= 0 &&
-                local.x() < n.contentW && local.y() < n.contentH)
-                return &n;
-            if ((n.type == "instance" || n.type == "stamp") && local.x() >= 0 && local.y() >= 0)
-                return &n;
+            QPointF local = xf.inverted(&ok).map(pos);
+            if (!ok || local.x() < 0 || local.y() < 0) continue;
+            bool hit = false;
+            if (n.type == "raster") hit = local.x() < n.contentW && local.y() < n.contentH;
+            else if (n.type == "instance" || n.type == "stamp") {
+                Symbol *t = win->doc().symbol(n.symbolId);
+                hit = t && local.x() < t->w && local.y() < t->h;
+            }
+            if (hit) { outParentXf = parentXf; return &n; }
         }
         return nullptr;
+    }
+    Node *pickNode(QPointF canvasPos, QTransform *parentXf = nullptr) {
+        Symbol *s = win->viewSym();
+        if (!s) return nullptr;
+        QTransform pxf;
+        Node *n = pickDeep(s->nodes, QTransform(), canvasPos, pxf);
+        if (parentXf) *parentXf = pxf;
+        return n;
+    }
+    void selectNode(Node *n) {
+        if (!n) return;
+        win->selected = n->id;
+        win->wsChanged();
+        win->refreshLayers();
+        win->refreshFilters();
+        win->refreshCombos();
+        update();
+    }
+    void mouseDoubleClickEvent(QMouseEvent *e) override {
+        Node *n = pickNode(toCanvas(e->position()));
+        if (!n) return;
+        selectNode(n);
+        if ((n->type == "instance" || n->type == "stamp") && !n->symbolId.isEmpty())
+            win->openSymbolTab(n->symbolId);
     }
     void mousePressEvent(QMouseEvent *e) override {
         lastPos = e->position();
@@ -453,15 +628,15 @@ protected:
         if (e->button() == Qt::MiddleButton) { panning = true; return; }
         if (e->button() != Qt::LeftButton) return;
         if (win->tool == TPicker) {
-            QImage img = renderSymbolCpu(win->doc, *win->rootSym());
+            QImage img = renderSymbolCpu(win->doc(), *win->viewSym());
             QPoint pt = c.toPoint();
-            if (img.rect().contains(pt)) win->color = img.pixelColor(pt);
+            if (img.rect().contains(pt)) { win->color = img.pixelColor(pt); win->wsChanged(); }
             return;
         }
         if (win->tool == TBrush || win->tool == TEraser) {
             Node *n = win->selectedNode();
             if (!n || n->type != "raster") {
-                if (Node *picked = pickNode(c)) { win->selected = picked->name; win->refreshLayers(); n = picked; }
+                if (Node *picked = pickNode(c)) { selectNode(picked); n = picked; }
             }
             if (n && n->type == "raster") {
                 win->snapshot();
@@ -475,11 +650,12 @@ protected:
             if (n && n->type == "raster") { win->snapshot(); floodFill(n, c); }
             return;
         }
-        // move / transform
-        if (Node *picked = pickNode(c)) {
-            win->selected = picked->name;
-            win->refreshLayers();
-            win->refreshFilters();
+        QTransform pxf;
+        if (Node *picked = pickNode(c, &pxf)) {
+            selectNode(picked);
+            dragParentXf = pxf;
+        } else {
+            dragParentXf = win->selectedParentXf();
         }
         if (Node *n = win->selectedNode()) {
             win->snapshot();
@@ -488,23 +664,26 @@ protected:
             startScale = n->scaleX; startRot = n->rotation;
         }
     }
+    QPointF toNodeLocal(Node *n, QPointF canvasPos, bool *ok) {
+        QTransform xf = win->selectedParentXf() * n->transform();
+        return xf.inverted(ok).map(canvasPos);
+    }
     void paintAt(QPointF canvasPos) {
         Node *n = win->selectedNode();
         if (!n) return;
         bool ok = false;
-        QPointF local = n->transform().inverted(&ok).map(canvasPos);
+        QPointF local = toNodeLocal(n, canvasPos, &ok);
         if (!ok) return;
         double r = win->brushSize / 2 / qMax(0.01, qAbs(n->scaleX));
-        paintStamp(win->doc, *n, local, r, win->color, win->tool == TEraser);
+        paintStamp(win->doc(), *n, local, r, win->color, win->tool == TEraser);
         refreshItems();
     }
     void floodFill(Node *n, QPointF canvasPos) {
         bool ok = false;
-        QPointF local = n->transform().inverted(&ok).map(canvasPos);
+        QPointF local = toNodeLocal(n, canvasPos, &ok);
         if (!ok) return;
-        QImage img = composeRaster(win->doc, *n);
-        QPoint off = rasterOffset(*n);
-        QPoint seed = local.toPoint() - off;
+        QImage img = composeRaster(win->doc(), *n);
+        QPoint seed = local.toPoint() - rasterOffset(*n);
         if (!img.rect().contains(seed)) return;
         QRgb target = img.pixel(seed);
         QRgb replacement = win->color.rgba();
@@ -528,27 +707,36 @@ protected:
             if (pt.y() + 1 < img.height()) stack.append({pt.x(), pt.y() + 1});
         }
         Node tmp = *n;
-        sliceIntoTiles(win->doc, tmp, img);
+        sliceIntoTiles(win->doc(), tmp, img);
         n->tiles = tmp.tiles;
         refreshItems();
     }
     void mouseMoveEvent(QMouseEvent *e) override {
         QPointF delta = e->position() - lastPos;
         lastPos = e->position();
-        if (panning) { pan += delta; update(); return; }
+        if (panning) {
+            pan += delta;
+            win->tab().ws.fitted = true;
+            win->wsChanged();
+            update();
+            return;
+        }
         if (painting) { paintAt(toCanvas(e->position())); return; }
         if (dragging) {
             Node *n = win->selectedNode();
             if (!n) return;
             QPointF total = (e->position() - dragStart) / zoom;
+            bool ok = false;
+            QTransform inv = dragParentXf.inverted(&ok);
+            QPointF local = ok ? inv.map(total) - inv.map(QPointF(0, 0)) : total;
             if (e->modifiers() & Qt::AltModifier) {
                 n->rotation = startRot + total.x() * 0.5;
             } else if (e->modifiers() & Qt::ShiftModifier) {
                 double s = qMax(0.02, startScale * (1 + total.x() / 200.0));
                 n->scaleX = n->scaleY = s;
             } else {
-                n->x = startX + total.x();
-                n->y = startY + total.y();
+                n->x = startX + local.x();
+                n->y = startY + local.y();
             }
             refreshItems();
         }
@@ -560,61 +748,430 @@ protected:
         if (e->mimeData()->hasUrls()) e->acceptProposedAction();
     }
     void dropEvent(QDropEvent *e) override {
-        win->snapshot();
+        QStringList docs, imgs;
         for (auto &url : e->mimeData()->urls()) {
             QString path = url.toLocalFile();
-            if (path.endsWith(".ppaint")) continue;
-            QString err;
-            Node n = importImageAsLayer(win->doc, path, false, &err);
-            if (err.isEmpty() && win->rootSym()) {
-                win->rootSym()->nodes.append(n);
-                win->selected = n.name;
-            }
+            (path.endsWith(".ppaint") ? docs : imgs).append(path);
         }
-        win->refreshAll();
+        for (auto &d : docs) win->openFileTab(d);
+        if (!imgs.isEmpty()) {
+            win->snapshot();
+            Symbol *sym = win->viewSym();
+            Node *sel = win->selectedNode();
+            QString groupId = sel && sel->type == "group" ? sel->id : QString();
+            for (auto &path : imgs) {
+                QString err;
+                Node n = importImageAsLayer(win->doc(), path, false, &err,
+                                            win->viewW(), win->viewH());
+                if (!err.isEmpty()) continue;
+                sym = win->viewSym();
+                if (!groupId.isEmpty()) {
+                    if (Node *g = findNode(*sym, groupId)) g->children.append(n);
+                    else sym->nodes.append(n);
+                } else sym->nodes.append(n);
+                win->selected = n.id;
+            }
+            win->refreshAll();
+        }
     }
 };
 
+void MainWin::syncWsFromUi() {
+    Workspace &ws = tab().ws;
+    ws.selectedId = selected;
+    ws.tool = toolName(tool);
+    ws.brushSize = brushSize;
+    ws.color = color.name(QColor::HexArgb);
+    ws.markers = showMarkers;
+    if (canvas) { ws.zoom = canvas->zoom; ws.panX = canvas->pan.x(); ws.panY = canvas->pan.y(); }
+}
+void MainWin::applyWsToUi() {
+    Workspace &ws = tab().ws;
+    selected = ws.selectedId;
+    if (!selected.isEmpty() && !findNode(*viewSym(), selected)) selected.clear();
+    if (selected.isEmpty() && !viewSym()->nodes.isEmpty())
+        selected = viewSym()->nodes.last().id;
+    tool = toolFromName(ws.tool);
+    brushSize = ws.brushSize;
+    color = QColor(ws.color);
+    if (!color.isValid()) color = QColor(30, 30, 30);
+    showMarkers = ws.markers;
+    if (canvas) {
+        canvas->zoom = ws.zoom > 0 ? ws.zoom : 1;
+        canvas->pan = {ws.panX, ws.panY};
+    }
+    for (auto *b : toolBtns) b->setChecked(b->property("tool").toInt() == tool);
+    if (brushSlider) { brushSlider->blockSignals(true); brushSlider->setValue(int(brushSize)); brushSlider->blockSignals(false); }
+    if (markerCheck) { markerCheck->blockSignals(true); markerCheck->setChecked(showMarkers); markerCheck->blockSignals(false); }
+    if (colorBtn)
+        colorBtn->setStyleSheet(QString("background:%1;color:%2")
+                                    .arg(color.name(), color.lightness() < 128 ? "#fff" : "#000"));
+}
+int MainWin::addTab(std::shared_ptr<Session> s, const QString &symbolId, bool focus) {
+    for (int i = 0; i < tabs.size(); i++)
+        if (tabs[i].s == s && tabs[i].symbolId == symbolId) {
+            if (focus) switchTab(i);
+            return i;
+        }
+    Tab t;
+    t.s = s;
+    t.symbolId = symbolId.isEmpty() ? s->doc.rootId : symbolId;
+    if (!s->path.isEmpty())
+        loadWorkspace(workspaceKey(s->path, t.symbolId), t.ws);
+    tabs.append(t);
+    int index = tabs.size() - 1;
+    if (tabWidget) {
+        switching = true;
+        tabWidget->addTab(new QWidget(this), tabTitle(tabs[index]));
+        switching = false;
+    }
+    if (focus) switchTab(index);
+    return index;
+}
+void MainWin::switchTab(int index, bool syncCurrent) {
+    if (index < 0 || index >= tabs.size()) return;
+    if (syncCurrent && !tabs.isEmpty() && cur != index) { syncWsFromUi(); saveWs(tab()); }
+    cur = index;
+    if (tabWidget && tabWidget->currentIndex() != index) {
+        switching = true;
+        tabWidget->setCurrentIndex(index);
+        switching = false;
+    }
+    applyWsToUi();
+    refreshAll();
+    if (canvas && !tab().ws.fitted)
+        QTimer::singleShot(0, this, [this]() { if (!tab().ws.fitted) canvas->fit(); });
+}
+void MainWin::openSymbolTab(const QString &symbolId) {
+    if (!doc().symbol(symbolId)) return;
+    addTab(tab().s, symbolId, true);
+}
+void MainWin::openFileTab(const QString &path) {
+    QString abs = QFileInfo(path).absoluteFilePath();
+    for (int i = 0; i < tabs.size(); i++)
+        if (tabs[i].s->path == abs && tabs[i].symbolId == tabs[i].s->doc.rootId) {
+            switchTab(i);
+            return;
+        }
+    auto s = std::make_shared<Session>();
+    QString err;
+    if (!loadDocument(abs, s->doc, &err)) {
+        QMessageBox::warning(this, "photon-paint", err);
+        return;
+    }
+    s->path = abs;
+    addTab(s, s->doc.rootId, true);
+}
+void MainWin::newKitbashTab(const QStringList &files) {
+    int w = 0, h = 0;
+    for (auto &f : files) {
+        QImage img = loadImageFile(f);
+        w = qMax(w, img.width()); h = qMax(h, img.height());
+    }
+    auto s = std::make_shared<Session>();
+    s->doc = makeDocument("kitbash", qBound(64, w, 4096), qBound(64, h, 4096));
+    for (auto &f : files) {
+        QString e;
+        Node n = importImageAsLayer(s->doc, f, false, &e);
+        if (e.isEmpty()) s->doc.root()->nodes.append(n);
+    }
+    s->dirty = true;
+    int i = addTab(s, s->doc.rootId, true);
+    if (!s->doc.root()->nodes.isEmpty()) {
+        selected = s->doc.root()->nodes.last().id;
+        tabs[i].ws.selectedId = selected;
+        refreshAll();
+    }
+}
+void MainWin::newUntitledTab() {
+    auto s = std::make_shared<Session>();
+    s->doc = makeDocument("untitled", 1920, 1080);
+    addTab(s, s->doc.rootId, true);
+}
+bool MainWin::saveSession(Session &s, bool alwaysDialog) {
+    QString path = s.path;
+    if (alwaysDialog || path.isEmpty())
+        path = QFileDialog::getSaveFileName(this, "Save", path, "photon-paint (*.ppaint)");
+    if (path.isEmpty()) return false;
+    if (!path.endsWith(".ppaint")) path += ".ppaint";
+    path = QFileInfo(path).absoluteFilePath();
+    QString e; qint64 written = 0;
+    if (!saveDocument(s.doc, path, false, &e, &written)) {
+        QMessageBox::warning(this, "photon-paint", e);
+        return false;
+    }
+    s.path = path;
+    s.dirty = false;
+    for (auto &t : tabs) if (t.s.get() == &s) saveWs(t);
+    refreshTabLabels();
+    setStatus(QString("saved +%1 KB").arg(written / 1024));
+    return true;
+}
+bool MainWin::promptSaveSession(Session &s) {
+    if (!s.dirty) return true;
+    auto btn = QMessageBox::question(
+        this, "photon-paint",
+        QString("Save %1?").arg(s.path.isEmpty() ? s.doc.name : QFileInfo(s.path).fileName()),
+        QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel);
+    if (btn == QMessageBox::Cancel) return false;
+    if (btn == QMessageBox::Save) return saveSession(s, false);
+    return true;
+}
+bool MainWin::closeTab(int index) {
+    if (index < 0 || index >= tabs.size()) return false;
+    auto s = tabs[index].s;
+    int sessionTabs = 0;
+    for (auto &t : tabs) if (t.s == s) sessionTabs++;
+    if (sessionTabs == 1 && !promptSaveSession(*s)) return false;
+    syncWsFromUi();
+    saveWs(tabs[index]);
+    tabs.remove(index);
+    if (tabWidget) {
+        switching = true;
+        tabWidget->removeTab(index);
+        switching = false;
+    }
+    if (tabs.isEmpty()) { newUntitledTab(); return true; }
+    cur = qBound(0, cur > index ? cur - 1 : cur, int(tabs.size()) - 1);
+    switchTab(cur, false); // UI state belonged to the closed tab
+    return true;
+}
+void MainWin::closeEvent(QCloseEvent *e) {
+    syncWsFromUi();
+    QSet<Session *> seen;
+    for (auto &t : tabs) {
+        saveWs(t);
+        if (seen.contains(t.s.get())) continue;
+        seen.insert(t.s.get());
+        if (!promptSaveSession(*t.s)) { e->ignore(); return; }
+    }
+    QStringList entries;
+    int currentEntry = 0;
+    for (int i = 0; i < tabs.size(); i++) {
+        if (tabs[i].s->path.isEmpty()) continue;
+        if (i == cur) currentEntry = entries.size();
+        entries.append(tabs[i].s->path + "\t" + tabs[i].symbolId);
+    }
+    saveSessionTabs(entries, currentEntry);
+    e->accept();
+}
+bool MainWin::eventFilter(QObject *obj, QEvent *e) {
+    if (tabWidget && obj == tabWidget->tabBar()) {
+        if (e->type() == QEvent::MouseButtonPress) {
+            auto *me = static_cast<QMouseEvent *>(e);
+            if (me->button() == Qt::MiddleButton) {
+                int i = tabWidget->tabBar()->tabAt(me->pos());
+                if (i >= 0) { closeTab(i); return true; }
+            }
+        } else if (e->type() == QEvent::DragEnter) {
+            auto *de = static_cast<QDragEnterEvent *>(e);
+            if (de->mimeData()->hasUrls()) { de->acceptProposedAction(); return true; }
+        } else if (e->type() == QEvent::Drop) {
+            auto *de = static_cast<QDropEvent *>(e);
+            QStringList imgs;
+            for (auto &url : de->mimeData()->urls()) {
+                QString path = url.toLocalFile();
+                if (path.endsWith(".ppaint")) openFileTab(path);
+                else imgs.append(path);
+            }
+            if (!imgs.isEmpty()) newKitbashTab(imgs);
+            de->acceptProposedAction();
+            return true;
+        }
+    }
+    return QMainWindow::eventFilter(obj, e);
+}
+void MainWin::keyPressEvent(QKeyEvent *e) {
+    if (e->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier)) {
+        QMainWindow::keyPressEvent(e);
+        return;
+    }
+    auto setTool = [&](Tool t) {
+        tool = t;
+        for (auto *b : toolBtns) b->setChecked(b->property("tool").toInt() == tool);
+        wsChanged();
+    };
+    switch (e->key()) {
+    case Qt::Key_V: setTool(TMove); break;
+    case Qt::Key_B: setTool(TBrush); break;
+    case Qt::Key_E: setTool(TEraser); break;
+    case Qt::Key_G: setTool(TFill); break;
+    case Qt::Key_I: setTool(TPicker); break;
+    case Qt::Key_F: canvas->fit(); break;
+    case Qt::Key_Comma:
+    case Qt::Key_Period:
+        tab().ws.clipFrame += e->key() == Qt::Key_Period ? 1 : -1;
+        wsChanged();
+        canvas->refreshItems();
+        break;
+    default: QMainWindow::keyPressEvent(e);
+    }
+}
+void MainWin::groupSelected() {
+    QStringList ids;
+    for (auto *item : layerList->selectedItems()) ids.append(item->data(Qt::UserRole).toString());
+    if (ids.isEmpty() && !selected.isEmpty()) ids.append(selected);
+    bool wasDirty = session().dirty;
+    snapshot();
+    QString err, gid;
+    if (!groupNodes(*viewSym(), ids, "", &err, &gid)) {
+        session().undoStack.removeLast();
+        session().dirty = wasDirty;
+        refreshTabLabels();
+        setStatus(err);
+        return;
+    }
+    selected = gid;
+    wsChanged();
+    refreshAll();
+}
+void MainWin::ungroupSelected() {
+    Node *n = selectedNode();
+    if (!n || n->type != "group") { setStatus("select a group"); return; }
+    bool wasDirty = session().dirty;
+    snapshot();
+    QString err;
+    if (!ungroupNode(*viewSym(), n->id, &err)) {
+        session().undoStack.removeLast();
+        session().dirty = wasDirty;
+        refreshTabLabels();
+        setStatus(err);
+        return;
+    }
+    if (!viewSym()->nodes.isEmpty()) selected = viewSym()->nodes.last().id;
+    wsChanged();
+    refreshAll();
+}
+void MainWin::dropLayers(const QStringList &ids, int row, int where) {
+    if (row < 0 || row >= rows.size()) return;
+    Row target = rows[row];
+    Symbol *sym = viewSym();
+    QString parentId;
+    int modelIndex = 0;
+    if (where == 1 && target.type == "group") {
+        parentId = target.id;
+        Node *g = findNode(*sym, target.id);
+        modelIndex = g ? int(g->children.size()) : 0;
+    } else {
+        parentId = target.parentId;
+        QVector<Node> *list = parentId.isEmpty() ? &sym->nodes
+                                                 : &findNode(*sym, parentId)->children;
+        int at = -1;
+        for (int i = 0; i < list->size(); i++) if ((*list)[i].id == target.id) at = i;
+        if (at < 0) return;
+        modelIndex = where == 0 ? at + 1 : at; // panel above = model after
+    }
+    // order dragged by current model position (ascending = panel bottom-up)
+    QStringList ordered = ids;
+    std::sort(ordered.begin(), ordered.end(), [&](const QString &a, const QString &b) {
+        auto pos = [&](const QString &id) {
+            QVector<Node> *list = parentList(*sym, id);
+            if (!list) return 0;
+            for (int i = 0; i < list->size(); i++) if ((*list)[i].id == id) return i;
+            return 0;
+        };
+        return pos(a) < pos(b);
+    });
+    snapshot();
+    QString err;
+    int inserted = 0;
+    for (auto &id : ordered) {
+        if (!moveNode(*sym, id, parentId, modelIndex + inserted, &err)) {
+            setStatus(err);
+            restore(session().undoStack.takeLast());
+            refreshAll();
+            return;
+        }
+        inserted++;
+        sym = viewSym();
+    }
+    touch();
+    refreshAll();
+}
 void MainWin::refreshAll() {
     refreshLayers();
     refreshFilters();
+    refreshCombos();
+    refreshTabLabels();
     if (canvas) canvas->refreshItems();
 }
 void MainWin::refreshLayers() {
     if (!layerList) return;
     layerList->blockSignals(true);
     layerList->clear();
-    Symbol *r = rootSym();
-    if (r) {
-        for (int i = r->nodes.size() - 1; i >= 0; i--) {
-            Node &n = r->nodes[i];
-            QString label = QString("%1 %2%3").arg(n.visible ? "◉" : "○", n.name,
-                                n.type == "raster" ? "" : " [" + n.type + "]");
-            auto *item = new QListWidgetItem(label, layerList);
-            item->setData(Qt::UserRole, n.name);
-            if (n.name == selected) layerList->setCurrentItem(item);
-        }
-    }
+    rows.clear();
+    Symbol *sym = viewSym();
+    QSet<QString> folded(tab().ws.folded.begin(), tab().ws.folded.end());
+    std::function<void(const QVector<Node> &, int, const QString &)> walk =
+        [&](const QVector<Node> &nodes, int depth, const QString &parentId) {
+            for (int i = nodes.size() - 1; i >= 0; i--) {
+                const Node &n = nodes[i];
+                rows.append({n.id, parentId, n.type, depth});
+                QString indent(depth * 2, ' ');
+                QString fold = n.type == "group" ? (folded.contains(n.id) ? "▸" : "▾") : " ";
+                QString label = QString("%1%2 %3 %4%5")
+                                    .arg(indent, fold, n.visible ? "◉" : "○", n.name,
+                                         n.type == "raster" ? "" : " [" + n.type + "]");
+                auto *item = new QListWidgetItem(label, layerList);
+                item->setData(Qt::UserRole, n.id);
+                item->setData(Qt::UserRole + 1, int(rows.size()) - 1);
+                if (n.id == selected) layerList->setCurrentItem(item);
+                if (n.type == "group" && !folded.contains(n.id))
+                    walk(n.children, depth + 1, n.id);
+            }
+        };
+    if (sym) walk(sym->nodes, 0, "");
     layerList->blockSignals(false);
     if (Node *n = selectedNode()) {
-        blendBox->setCurrentText(n->blend);
-        exportBox->setCurrentText(n->exportMode);
+        blendBox->blockSignals(true); blendBox->setCurrentText(n->blend); blendBox->blockSignals(false);
+        exportBox->blockSignals(true); exportBox->setCurrentText(n->exportMode); exportBox->blockSignals(false);
+        storageBox->blockSignals(true);
+        int si = storageBox->findData(n->storage);
+        if (si >= 0) storageBox->setCurrentIndex(si);
+        storageBox->setToolTip("Tile storage: " + effectiveStorage(doc(), *n) +
+                               (effectiveStorage(doc(), *n) == "lossless" ? "" : " (lossy)"));
+        storageBox->blockSignals(false);
+        storageBox->setEnabled(n->type == "raster");
+        opacitySlider->blockSignals(true);
         opacitySlider->setValue(int(n->opacity * 100));
+        opacitySlider->blockSignals(false);
     }
+}
+void MainWin::refreshCombos() {
+    if (!variantBox || !clipBox) return;
+    Symbol *sym = viewSym();
+    variantBox->blockSignals(true);
+    variantBox->clear();
+    variantBox->addItem("variant: default", "");
+    if (sym)
+        for (auto &g : sym->variantGroups)
+            for (auto &opt : g.options)
+                variantBox->addItem(g.name + "=" + opt, g.name + "=" + opt);
+    for (auto it = tab().ws.variantChoices.begin(); it != tab().ws.variantChoices.end(); ++it) {
+        int vi = variantBox->findData(it.key() + "=" + it.value());
+        if (vi >= 0) { variantBox->setCurrentIndex(vi); break; }
+    }
+    variantBox->setVisible(variantBox->count() > 1);
+    variantBox->blockSignals(false);
+    clipBox->blockSignals(true);
+    clipBox->clear();
+    clipBox->addItem("clip: none", "");
+    if (sym) for (auto &c : sym->clips) clipBox->addItem("clip: " + c.name, c.name);
+    int ci = clipBox->findData(tab().ws.clipName);
+    if (ci >= 0) clipBox->setCurrentIndex(ci);
+    clipBox->setVisible(clipBox->count() > 1);
+    clipBox->blockSignals(false);
 }
 void MainWin::refreshFilters() {
     if (!filterList) return;
     filterList->blockSignals(true);
     filterList->clear();
     if (Node *n = selectedNode()) {
-        for (auto &f : n->filters) {
-            auto *item = new QListWidgetItem(QString("%1 %2").arg(f.enabled ? "◉" : "○", f.type), filterList);
-            item->setData(Qt::UserRole, f.type);
-        }
+        for (auto &f : n->filters)
+            new QListWidgetItem(QString("%1 %2").arg(f.enabled ? "◉" : "○", f.type), filterList);
         if (filterList->count()) filterList->setCurrentRow(0);
     }
     filterList->blockSignals(false);
-    // param sliders for current filter
     Node *n = selectedNode();
     int row = filterList->currentRow();
     QVector<ParamSpec> specs;
@@ -640,49 +1197,39 @@ int runGui(const GuiOptions &opts) {
     fmt.setProfile(QSurfaceFormat::CoreProfile);
     QSurfaceFormat::setDefaultFormat(fmt);
     MainWin win(opts);
-    win.setWindowTitle("photon-paint");
     win.resize(1280, 800);
-    win.doc = makeDocument("untitled", 1920, 1080);
-
-    // initial document from args
-    QString err;
-    if (!opts.addLayerDoc.isEmpty()) {
-        if (loadDocument(opts.addLayerDoc, win.doc, &err)) {
-            win.currentPath = opts.addLayerDoc;
-            Node n = importImageAsLayer(win.doc, opts.addLayerImg, false, &err);
-            if (err.isEmpty()) { win.rootSym()->nodes.append(n); win.selected = n.name; }
-        }
-    } else if (opts.kitbash && !opts.files.isEmpty()) {
-        int w = 0, h = 0;
-        for (auto &f : opts.files) {
-            QImage img = loadImageFile(f);
-            w = qMax(w, img.width()); h = qMax(h, img.height());
-        }
-        if (w > 0) win.doc = makeDocument("kitbash", qMin(w, 4096), qMin(h, 4096));
-        for (auto &f : opts.files) {
-            QString e;
-            Node n = importImageAsLayer(win.doc, f, false, &e);
-            if (e.isEmpty()) { win.rootSym()->nodes.append(n); win.selected = n.name; }
-        }
-    } else if (!opts.files.isEmpty()) {
-        QString first = opts.files[0];
-        if (first.endsWith(".ppaint")) {
-            if (loadDocument(first, win.doc, &err)) win.currentPath = first;
-            else QMessageBox::warning(&win, "photon-paint", err);
-        } else {
-            // images: kitbash them
-            GuiOptions o2 = opts; o2.kitbash = true;
-            return runGui(o2);
-        }
-        for (auto &n : win.rootSym()->nodes) if (n.type == "raster") win.selected = n.name;
-    }
 
     auto *central = new QWidget(&win);
     auto *layout = new QHBoxLayout(central);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
+    auto *left = new QWidget(&win);
+    auto *lv = new QVBoxLayout(left);
+    lv->setContentsMargins(0, 0, 0, 0);
+    lv->setSpacing(0);
+    win.tabWidget = new QTabWidget(&win);
+    win.tabWidget->setTabsClosable(true);
+    win.tabWidget->setMovable(true);
+    win.tabWidget->setDocumentMode(true);
+    win.tabWidget->tabBar()->setAcceptDrops(true);
+    win.tabWidget->tabBar()->installEventFilter(&win);
+    lv->addWidget(win.tabWidget);
     win.canvas = new Canvas(&win);
-    layout->addWidget(win.canvas, 1);
+    lv->addWidget(win.canvas, 1);
+    layout->addWidget(left, 1);
+    QObject::connect(win.tabWidget, &QTabWidget::currentChanged, &win, [&win](int i) {
+        if (!win.switching && i >= 0) win.switchTab(i);
+    });
+    QObject::connect(win.tabWidget, &QTabWidget::tabCloseRequested, &win,
+                     [&win](int i) { win.closeTab(i); });
+    QObject::connect(win.tabWidget->tabBar(), &QTabBar::tabMoved, &win,
+                     [&win](int from, int to) {
+                         if (from >= 0 && from < win.tabs.size() && to >= 0 && to < win.tabs.size()) {
+                             Tab t = win.tabs.takeAt(from);
+                             win.tabs.insert(to, t);
+                             win.cur = to;
+                         }
+                     });
 
     auto *side = new QWidget(&win);
     side->setFixedWidth(260);
@@ -691,41 +1238,72 @@ int runGui(const GuiOptions &opts) {
     sv->setSpacing(4);
     auto *toolRow = new QHBoxLayout();
     struct ToolBtn { QString label; Tool tool; QString tip; };
-    for (auto tb : QVector<ToolBtn>{{"Move", TMove, "V drag move, Shift scale, Alt rotate"},
+    for (auto tb : QVector<ToolBtn>{{"Move", TMove, "V drag move, Shift scale, Alt rotate. Double-click instance opens symbol"},
                                     {"Brush", TBrush, "B"}, {"Erase", TEraser, "E"},
                                     {"Fill", TFill, "G"}, {"Pick", TPicker, "I"}}) {
         auto *b = new QPushButton(tb.label, side);
         b->setToolTip(tb.tip);
         b->setCheckable(true);
-        if (tb.tool == TMove) b->setChecked(true);
-        QObject::connect(b, &QPushButton::clicked, &win, [&win, tb, toolRow]() {
+        b->setProperty("tool", int(tb.tool));
+        win.toolBtns.append(b);
+        QObject::connect(b, &QPushButton::clicked, &win, [&win, tb]() {
             win.tool = tb.tool;
-            for (int i = 0; i < toolRow->count(); i++)
-                if (auto *btn = qobject_cast<QPushButton *>(toolRow->itemAt(i)->widget()))
-                    btn->setChecked(btn->text() == tb.label);
+            for (auto *btn : win.toolBtns) btn->setChecked(btn->property("tool").toInt() == win.tool);
+            win.wsChanged();
         });
         toolRow->addWidget(b);
     }
     sv->addLayout(toolRow);
     auto *colorRow = new QHBoxLayout();
-    auto *colorBtn = new QPushButton("Colour", side);
-    QObject::connect(colorBtn, &QPushButton::clicked, &win, [&win]() {
+    win.colorBtn = new QPushButton("Colour", side);
+    QObject::connect(win.colorBtn, &QPushButton::clicked, &win, [&win]() {
         QColor c = QColorDialog::getColor(win.color, &win, "Colour",
                                           QColorDialog::ShowAlphaChannel);
-        if (c.isValid()) win.color = c;
+        if (c.isValid()) {
+            win.color = c;
+            win.colorBtn->setStyleSheet(QString("background:%1;color:%2")
+                                            .arg(c.name(), c.lightness() < 128 ? "#fff" : "#000"));
+            win.wsChanged();
+        }
     });
-    colorRow->addWidget(colorBtn);
-    auto *brushSlider = new QSlider(Qt::Horizontal, side);
-    brushSlider->setRange(1, 256);
-    brushSlider->setValue(int(win.brushSize));
-    brushSlider->setToolTip("Brush size");
-    QObject::connect(brushSlider, &QSlider::valueChanged, &win,
-                     [&win](int v) { win.brushSize = v; });
-    colorRow->addWidget(brushSlider);
+    colorRow->addWidget(win.colorBtn);
+    win.brushSlider = new QSlider(Qt::Horizontal, side);
+    win.brushSlider->setRange(1, 256);
+    win.brushSlider->setValue(24);
+    win.brushSlider->setToolTip("Brush size");
+    QObject::connect(win.brushSlider, &QSlider::valueChanged, &win,
+                     [&win](int v) { win.brushSize = v; win.wsChanged(); });
+    colorRow->addWidget(win.brushSlider);
     sv->addLayout(colorRow);
+    win.variantBox = new QComboBox(side);
+    win.variantBox->setToolTip("Variant preview (per tab)");
+    sv->addWidget(win.variantBox);
+    win.clipBox = new QComboBox(side);
+    win.clipBox->setToolTip("Clip preview (per tab), ,/. step frame");
+    sv->addWidget(win.clipBox);
+    QObject::connect(win.variantBox, &QComboBox::currentIndexChanged, &win, [&win](int i) {
+        QString v = win.variantBox->itemData(i).toString();
+        if (v.contains('=')) {
+            auto parts = v.split('=');
+            win.tab().ws.variantChoices[parts[0]] = parts[1];
+        } else win.tab().ws.variantChoices.clear();
+        win.wsChanged();
+        win.canvas->refreshItems();
+    });
+    QObject::connect(win.clipBox, &QComboBox::currentIndexChanged, &win, [&win](int i) {
+        win.tab().ws.clipName = win.clipBox->itemData(i).toString();
+        win.tab().ws.clipFrame = 0;
+        win.wsChanged();
+        win.canvas->refreshItems();
+    });
 
     sv->addWidget(new QLabel("Layers", side));
-    win.layerList = new QListWidget(side);
+    win.layerList = new LayerList(side);
+    win.layerList->setToolTip("Ctrl+G group, drag to reorder, double-click instance opens symbol");
+    win.layerList->onDrop = [&win](const QStringList &ids, int row, int where) {
+        win.dropLayers(ids, row, where);
+    };
+    win.layerList->setContextMenuPolicy(Qt::CustomContextMenu);
     sv->addWidget(win.layerList, 1);
     auto *layerBtns = new QHBoxLayout();
     auto addBtn = [&](const QString &label, const QString &tip, auto fn) {
@@ -735,48 +1313,56 @@ int runGui(const GuiOptions &opts) {
         layerBtns->addWidget(b);
         return b;
     };
-    addBtn("+", "New layer", [&win]() {
+    auto targetList = [&win]() -> QVector<Node> * {
+        Node *sel = win.selectedNode();
+        if (sel && sel->type == "group") return &sel->children;
+        return &win.viewSym()->nodes;
+    };
+    addBtn("+", "New layer", [&win, targetList]() {
         win.snapshot();
-        Node n; n.id = newId(); n.name = "layer" + QString::number(win.rootSym()->nodes.size() + 1);
-        n.type = "raster"; n.contentW = win.doc.w; n.contentH = win.doc.h;
-        win.rootSym()->nodes.append(n);
-        win.selected = n.name;
+        Node n; n.id = newId();
+        n.name = "layer" + QString::number(win.viewSym()->nodes.size() + 1);
+        n.type = "raster"; n.contentW = win.viewW(); n.contentH = win.viewH();
+        targetList()->append(n);
+        win.selected = n.id;
+        win.wsChanged();
         win.refreshAll();
     });
-    addBtn("Import", "Kit-bash images as layers", [&win]() {
+    addBtn("Import", "Kit-bash images as layers", [&win, targetList]() {
         QStringList files = QFileDialog::getOpenFileNames(
             &win, "Import as layers", {},
             "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif);;All (*)");
         if (files.isEmpty()) return;
         win.snapshot();
+        QString groupId;
+        if (Node *sel = win.selectedNode(); sel && sel->type == "group") groupId = sel->id;
         for (auto &f : files) {
             QString e;
-            Node n = importImageAsLayer(win.doc, f, false, &e);
-            if (e.isEmpty()) { win.rootSym()->nodes.append(n); win.selected = n.name; }
+            Node n = importImageAsLayer(win.doc(), f, false, &e, win.viewW(), win.viewH());
+            if (!e.isEmpty()) continue;
+            if (!groupId.isEmpty()) findNode(*win.viewSym(), groupId)->children.append(n);
+            else win.viewSym()->nodes.append(n);
+            win.selected = n.id;
+        }
+        win.wsChanged();
+        win.refreshAll();
+    });
+    addBtn("Dup", "Duplicate layer/group", [&win]() {
+        if (win.selected.isEmpty()) return;
+        win.snapshot();
+        if (Node *copy = duplicateNode(*win.viewSym(), win.selected)) {
+            win.selected = copy->id;
+            win.wsChanged();
         }
         win.refreshAll();
     });
-    addBtn("Dup", "Duplicate layer", [&win]() {
-        Node *n = win.selectedNode();
-        if (!n) return;
+    addBtn("Del", "Delete layer/group", [&win]() {
+        if (win.selected.isEmpty()) return;
         win.snapshot();
-        Node copy = *n;
-        copy.id = newId();
-        copy.name = n->name + " copy";
-        copy.x += 16; copy.y += 16;
-        win.rootSym()->nodes.append(copy);
-        win.selected = copy.name;
-        win.refreshAll();
-    });
-    addBtn("Del", "Delete layer", [&win]() {
-        Symbol *r = win.rootSym();
-        for (int i = 0; i < r->nodes.size(); i++)
-            if (r->nodes[i].name == win.selected) {
-                win.snapshot();
-                r->nodes.remove(i);
-                break;
-            }
-        if (!r->nodes.isEmpty()) win.selected = r->nodes.last().name;
+        deleteNode(*win.viewSym(), win.selected);
+        win.selected.clear();
+        if (!win.viewSym()->nodes.isEmpty()) win.selected = win.viewSym()->nodes.last().id;
+        win.wsChanged();
         win.refreshAll();
     });
     addBtn("Flip", "Flip layer", [&win]() {
@@ -787,6 +1373,16 @@ int runGui(const GuiOptions &opts) {
         }
     });
     sv->addLayout(layerBtns);
+    auto *groupBtns = new QHBoxLayout();
+    auto *groupBtn = new QPushButton("Group", side);
+    groupBtn->setToolTip("Group selected layers (Ctrl+G). One level; deeper = symbol");
+    QObject::connect(groupBtn, &QPushButton::clicked, &win, [&win]() { win.groupSelected(); });
+    groupBtns->addWidget(groupBtn);
+    auto *ungroupBtn = new QPushButton("Ungroup", side);
+    ungroupBtn->setToolTip("Ungroup (Ctrl+Shift+G)");
+    QObject::connect(ungroupBtn, &QPushButton::clicked, &win, [&win]() { win.ungroupSelected(); });
+    groupBtns->addWidget(ungroupBtn);
+    sv->addLayout(groupBtns);
 
     auto *form = new QFormLayout();
     win.blendBox = new QComboBox(side);
@@ -797,36 +1393,125 @@ int runGui(const GuiOptions &opts) {
     win.exportBox->addItems({"inherit", "separate", "flatten", "omit", "data"});
     win.exportBox->setToolTip("Export mode");
     form->addRow("Export", win.exportBox);
+    win.storageBox = new QComboBox(side);
+    win.storageBox->addItem("inherit", "inherit");
+    win.storageBox->addItem("lossless", "lossless");
+    win.storageBox->addItem("photo95 lossy", "photo95");
+    win.storageBox->addItem("photo90 lossy", "photo90");
+    win.storageBox->setToolTip("Tile storage quality; lossy shrinks photo layers");
+    form->addRow("Storage", win.storageBox);
     win.opacitySlider = new QSlider(Qt::Horizontal, side);
     win.opacitySlider->setRange(0, 100);
     win.opacitySlider->setValue(100);
     form->addRow("Opacity", win.opacitySlider);
     sv->addLayout(form);
     QObject::connect(win.blendBox, &QComboBox::currentTextChanged, &win, [&win](const QString &t) {
-        if (Node *n = win.selectedNode()) { n->blend = t; win.canvas->refreshItems(); }
+        if (Node *n = win.selectedNode(); n && n->blend != t) {
+            n->blend = t; win.touch(); win.canvas->refreshItems();
+        }
     });
     QObject::connect(win.exportBox, &QComboBox::currentTextChanged, &win, [&win](const QString &t) {
-        if (Node *n = win.selectedNode()) n->exportMode = t;
+        if (Node *n = win.selectedNode(); n && n->exportMode != t) {
+            n->exportMode = t; win.touch();
+        }
+    });
+    QObject::connect(win.storageBox, &QComboBox::currentIndexChanged, &win, [&win](int i) {
+        Node *n = win.selectedNode();
+        QString mode = win.storageBox->itemData(i).toString();
+        if (n && n->storage != mode) {
+            n->storage = mode;
+            win.touch();
+            win.setStatus("storage " + effectiveStorage(win.doc(), *n) +
+                          " (applies on save)");
+            win.refreshLayers();
+        }
     });
     QObject::connect(win.opacitySlider, &QSlider::valueChanged, &win, [&win](int v) {
-        if (Node *n = win.selectedNode()) { n->opacity = v / 100.0; win.canvas->refreshItems(); }
+        if (Node *n = win.selectedNode()) {
+            n->opacity = v / 100.0; win.touch(); win.canvas->refreshItems();
+        }
     });
     QObject::connect(win.layerList, &QListWidget::itemClicked, &win,
                      [&win](QListWidgetItem *item) {
-                         QString name = item->data(Qt::UserRole).toString();
-                         // click on eye glyph area toggles visibility
-                         if (win.layerList->visualItemRect(item).left() + 22 >
-                             win.layerList->mapFromGlobal(QCursor::pos()).x()) {
-                             if (Node *n = findNode(*win.rootSym(), name)) {
-                                 n->visible = !n->visible;
-                                 win.refreshAll();
-                                 return;
-                             }
+                         QString id = item->data(Qt::UserRole).toString();
+                         int row = item->data(Qt::UserRole + 1).toInt();
+                         int x = win.layerList->mapFromGlobal(QCursor::pos()).x() -
+                                 win.layerList->visualItemRect(item).left();
+                         Node *n = findNode(*win.viewSym(), id);
+                         if (!n) return;
+                         if (QApplication::keyboardModifiers() &
+                             (Qt::ControlModifier | Qt::ShiftModifier)) {
+                             win.selected = id;
+                             win.refreshFilters();
+                             return;
                          }
-                         win.selected = name;
+                         int depth = row >= 0 && row < win.rows.size() ? win.rows[row].depth : 0;
+                         if (n->type == "group" && x < 18 + depth * 14) {
+                             QStringList &folded = win.tab().ws.folded;
+                             if (folded.contains(id)) folded.removeAll(id);
+                             else folded.append(id);
+                             win.selected = id;
+                             win.wsChanged();
+                             win.refreshLayers();
+                             return;
+                         }
+                         if (x < 36 + depth * 14 && !(QApplication::keyboardModifiers() &
+                                                      (Qt::ControlModifier | Qt::ShiftModifier))) {
+                             n->visible = !n->visible;
+                             win.touch();
+                             win.selected = id;
+                             win.refreshAll();
+                             return;
+                         }
+                         win.selected = id;
+                         win.wsChanged();
                          win.refreshLayers();
                          win.refreshFilters();
+                         win.refreshCombos();
                          win.canvas->update();
+                     });
+    QObject::connect(win.layerList, &QListWidget::itemDoubleClicked, &win,
+                     [&win](QListWidgetItem *item) {
+                         Node *n = findNode(*win.viewSym(), item->data(Qt::UserRole).toString());
+                         if (!n) return;
+                         if ((n->type == "instance" || n->type == "stamp") && !n->symbolId.isEmpty())
+                             win.openSymbolTab(n->symbolId);
+                         else if (n->type == "group") {
+                             QStringList &folded = win.tab().ws.folded;
+                             if (folded.contains(n->id)) folded.removeAll(n->id);
+                             else folded.append(n->id);
+                             win.wsChanged();
+                             win.refreshLayers();
+                         }
+                     });
+    QObject::connect(win.layerList, &QListWidget::customContextMenuRequested, &win,
+                     [&win](const QPoint &pos) {
+                         QListWidgetItem *item = win.layerList->itemAt(pos);
+                         if (!item) return;
+                         win.selected = item->data(Qt::UserRole).toString();
+                         win.refreshLayers();
+                         Node *n = win.selectedNode();
+                         QMenu menu(&win);
+                         if (n && (n->type == "instance" || n->type == "stamp"))
+                             menu.addAction("Open symbol", &win, [&win, n]() {
+                                 win.openSymbolTab(n->symbolId);
+                             });
+                         menu.addAction("Group", &win, [&win]() { win.groupSelected(); });
+                         if (n && n->type == "group")
+                             menu.addAction("Ungroup", &win, [&win]() { win.ungroupSelected(); });
+                         menu.addAction("Duplicate", &win, [&win]() {
+                             win.snapshot();
+                             if (Node *c = duplicateNode(*win.viewSym(), win.selected))
+                                 win.selected = c->id;
+                             win.refreshAll();
+                         });
+                         menu.addAction("Delete", &win, [&win]() {
+                             win.snapshot();
+                             deleteNode(*win.viewSym(), win.selected);
+                             win.selected.clear();
+                             win.refreshAll();
+                         });
+                         menu.exec(win.layerList->mapToGlobal(pos));
                      });
 
     sv->addWidget(new QLabel("Filters", side));
@@ -859,7 +1544,8 @@ int runGui(const GuiOptions &opts) {
             if (i >= specs.size()) return;
             n->filters[row].params[specs[i].name] =
                 specs[i].min + (specs[i].max - specs[i].min) * v / 1000.0;
-            win.canvas->updateItemFilters(n->name, n->filters); // GPU re-render only
+            win.touch();
+            win.canvas->updateItemFilters(n->name, n->filters);
         });
     }
     QObject::connect(addFilter, &QPushButton::clicked, &win, [&win]() {
@@ -867,7 +1553,7 @@ int runGui(const GuiOptions &opts) {
             win.snapshot();
             n->filters.append(defaultFilter(win.filterAddBox->currentText()));
             win.refreshFilters();
-            win.canvas->updateItemFilters(n->name, n->filters);
+            win.canvas->refreshItems();
         }
     });
     QObject::connect(toggleFilter, &QPushButton::clicked, &win, [&win]() {
@@ -875,8 +1561,9 @@ int runGui(const GuiOptions &opts) {
         int row = win.filterList->currentRow();
         if (n && row >= 0 && row < n->filters.size()) {
             n->filters[row].enabled = !n->filters[row].enabled;
+            win.touch();
             win.refreshFilters();
-            win.canvas->updateItemFilters(n->name, n->filters);
+            win.canvas->refreshItems();
         }
     });
     QObject::connect(delFilter, &QPushButton::clicked, &win, [&win]() {
@@ -886,87 +1573,154 @@ int runGui(const GuiOptions &opts) {
             win.snapshot();
             n->filters.remove(row);
             win.refreshFilters();
-            win.canvas->updateItemFilters(n->name, n->filters);
+            win.canvas->refreshItems();
         }
     });
     QObject::connect(win.filterList, &QListWidget::currentRowChanged, &win,
                      [&win](int) { win.refreshFilters(); });
-    auto *markerCheck = new QCheckBox("Markers", side);
-    markerCheck->setChecked(true);
-    QObject::connect(markerCheck, &QCheckBox::toggled, &win, [&win](bool on) {
+    win.markerCheck = new QCheckBox("Markers", side);
+    win.markerCheck->setChecked(true);
+    QObject::connect(win.markerCheck, &QCheckBox::toggled, &win, [&win](bool on) {
         win.showMarkers = on;
+        win.wsChanged();
         win.canvas->update();
     });
-    sv->addWidget(markerCheck);
+    sv->addWidget(win.markerCheck);
     layout->addWidget(side);
     win.setCentralWidget(central);
 
     auto *fileMenu = win.menuBar()->addMenu("File");
-    auto saveAs = [&win](bool alwaysDialog) {
-        QString path = win.currentPath;
-        if (alwaysDialog || path.isEmpty())
-            path = QFileDialog::getSaveFileName(&win, "Save", path, "photon-paint (*.ppaint)");
-        if (path.isEmpty()) return;
-        if (!path.endsWith(".ppaint")) path += ".ppaint";
-        QString e; qint64 written = 0;
-        if (saveDocument(win.doc, path, false, &e, &written)) {
-            win.currentPath = path;
-            win.setWindowTitle("photon-paint — " + path);
-            win.setStatus(QString("saved +%1 KB").arg(written / 1024));
-        } else QMessageBox::warning(&win, "photon-paint", e);
-    };
+    fileMenu->addAction("New Tab", QKeySequence("Ctrl+T"), &win,
+                        [&win]() { win.newUntitledTab(); });
     fileMenu->addAction("Open…", QKeySequence::Open, &win, [&win]() {
-        QString path = QFileDialog::getOpenFileName(&win, "Open", {}, "photon-paint (*.ppaint);;Images (*.png *.jpg *.webp)");
-        if (path.isEmpty()) return;
-        QString e;
-        if (path.endsWith(".ppaint") && loadDocument(path, win.doc, &e)) {
-            win.currentPath = path;
-            if (!win.rootSym()->nodes.isEmpty()) win.selected = win.rootSym()->nodes.last().name;
-            win.refreshAll();
-            win.canvas->fit();
-        } else if (!path.endsWith(".ppaint")) {
-            win.snapshot();
-            Node n = importImageAsLayer(win.doc, path, false, &e);
-            if (e.isEmpty()) { win.rootSym()->nodes.append(n); win.selected = n.name; win.refreshAll(); }
-        } else QMessageBox::warning(&win, "photon-paint", e);
+        QStringList files = QFileDialog::getOpenFileNames(
+            &win, "Open", {}, "photon-paint (*.ppaint);;Images (*.png *.jpg *.jpeg *.webp *.bmp);;All (*)");
+        QStringList imgs;
+        for (auto &f : files) {
+            if (f.endsWith(".ppaint")) win.openFileTab(f);
+            else imgs.append(f);
+        }
+        if (!imgs.isEmpty()) win.newKitbashTab(imgs);
     });
-    fileMenu->addAction("Save", QKeySequence::Save, &win, [saveAs]() { saveAs(false); });
-    fileMenu->addAction("Save As…", QKeySequence::SaveAs, &win, [saveAs]() { saveAs(true); });
+    fileMenu->addAction("Save", QKeySequence::Save, &win,
+                        [&win]() { win.saveSession(win.session(), false); });
+    fileMenu->addAction("Save As…", QKeySequence::SaveAs, &win,
+                        [&win]() { win.saveSession(win.session(), true); });
+    fileMenu->addAction("Close Tab", QKeySequence("Ctrl+W"), &win,
+                        [&win]() { win.closeTab(win.cur); });
     fileMenu->addAction("Export PNG/WebP…", &win, [&win]() {
         QString path = QFileDialog::getSaveFileName(&win, "Export", {}, "PNG (*.png);;WebP (*.webp)");
         if (path.isEmpty()) return;
         QString e;
-        if (!exportFlatten(win.doc, path, &e)) QMessageBox::warning(&win, "photon-paint", e);
+        if (!exportFlatten(win.doc(), path, &e)) QMessageBox::warning(&win, "photon-paint", e);
         else win.setStatus("exported " + path);
     });
     fileMenu->addAction("Export layers…", &win, [&win]() {
         QString dir = QFileDialog::getExistingDirectory(&win, "Export layers + manifest");
         if (dir.isEmpty()) return;
         QString e;
-        if (!exportSeparate(win.doc, dir, &e)) QMessageBox::warning(&win, "photon-paint", e);
+        if (!exportSeparate(win.doc(), dir, &e)) QMessageBox::warning(&win, "photon-paint", e);
         else win.setStatus("exported layers to " + dir);
     });
     auto *editMenu = win.menuBar()->addMenu("Edit");
     editMenu->addAction("Undo", QKeySequence::Undo, &win, [&win]() {
-        if (win.undoStack.isEmpty()) return;
-        win.redoStack.append(win.doc.manifest());
-        win.restore(win.undoStack.takeLast());
+        Session &s = win.session();
+        if (s.undoStack.isEmpty()) return;
+        s.redoStack.append(win.doc().manifest());
+        win.restore(s.undoStack.takeLast());
         win.refreshAll();
     });
     editMenu->addAction("Redo", QKeySequence::Redo, &win, [&win]() {
-        if (win.redoStack.isEmpty()) return;
-        win.undoStack.append(win.doc.manifest());
-        win.restore(win.redoStack.takeLast());
+        Session &s = win.session();
+        if (s.redoStack.isEmpty()) return;
+        s.undoStack.append(win.doc().manifest());
+        win.restore(s.redoStack.takeLast());
         win.refreshAll();
     });
+    editMenu->addAction("Group", QKeySequence("Ctrl+G"), &win,
+                        [&win]() { win.groupSelected(); });
+    editMenu->addAction("Ungroup", QKeySequence("Ctrl+Shift+G"), &win,
+                        [&win]() { win.ungroupSelected(); });
     auto *viewMenu = win.menuBar()->addMenu("View");
-    viewMenu->addAction("Fit", QKeySequence("F"), &win, [&win]() { win.canvas->fit(); });
+    viewMenu->addAction("Fit", &win, [&win]() { win.canvas->fit(); });
+    viewMenu->addAction("Next Tab", QKeySequence("Ctrl+Tab"), &win, [&win]() {
+        if (!win.tabs.isEmpty()) win.switchTab((win.cur + 1) % win.tabs.size());
+    });
+    viewMenu->addAction("Prev Tab", QKeySequence("Ctrl+Shift+Tab"), &win, [&win]() {
+        if (!win.tabs.isEmpty())
+            win.switchTab((win.cur + win.tabs.size() - 1) % win.tabs.size());
+    });
 
+    // initial tabs
+    if (!opts.addLayerDoc.isEmpty()) {
+        win.openFileTab(opts.addLayerDoc);
+        if (!win.tabs.isEmpty()) {
+            win.snapshot();
+            QString e;
+            Node n = importImageAsLayer(win.doc(), opts.addLayerImg, false, &e);
+            if (e.isEmpty()) {
+                win.doc().root()->nodes.append(n);
+                win.selected = n.id;
+            }
+        }
+    } else if (opts.kitbash && !opts.files.isEmpty()) {
+        QStringList imgs;
+        for (auto &f : opts.files) {
+            if (f.endsWith(".ppaint")) win.openFileTab(f);
+            else imgs.append(f);
+        }
+        if (!imgs.isEmpty()) win.newKitbashTab(imgs);
+    } else if (!opts.files.isEmpty()) {
+        QStringList imgs;
+        for (auto &f : opts.files) {
+            if (f.endsWith(".ppaint")) win.openFileTab(f);
+            else imgs.append(f);
+        }
+        if (!imgs.isEmpty()) win.newKitbashTab(imgs);
+        if (!imgs.isEmpty() && win.tabs.size() > 1) win.switchTab(0);
+    }
+    if (win.tabs.isEmpty() && opts.screenshot.isEmpty() && !opts.benchBoot) {
+        int current = 0;
+        QStringList entries = loadSessionTabs(&current);
+        QMap<QString, std::shared_ptr<Session>> byPath;
+        int focus = 0;
+        for (auto &entry : entries) {
+            auto parts = entry.split('\t');
+            if (parts.isEmpty() || !QFile::exists(parts[0])) continue;
+            auto s = byPath.value(parts[0]);
+            if (!s) {
+                s = std::make_shared<Session>();
+                QString e;
+                if (!loadDocument(parts[0], s->doc, &e)) continue;
+                s->path = parts[0];
+                byPath[parts[0]] = s;
+            }
+            QString symId = parts.size() > 1 ? parts[1] : s->doc.rootId;
+            if (!s->doc.symbol(symId)) symId = s->doc.rootId;
+            int idx = win.addTab(s, symId, false);
+            if (entries.indexOf(entry) == current) focus = idx;
+        }
+        if (!win.tabs.isEmpty()) win.switchTab(qBound(0, focus, int(win.tabs.size()) - 1));
+    }
+    if (win.tabs.isEmpty()) win.newUntitledTab();
+    if (!opts.openSymbol.isEmpty()) {
+        for (int i = 0; i < win.tabs.size(); i++) {
+            if (Symbol *s = win.tabs[i].s->doc.symbolByName(opts.openSymbol)) {
+                win.switchTab(i);
+                win.openSymbolTab(s->id);
+                break;
+            }
+        }
+    }
+    win.applyWsToUi();
     win.refreshAll();
     win.show();
-    QTimer::singleShot(0, &win, [&win]() { win.canvas->fit(); });
+    QTimer::singleShot(0, &win, [&win]() {
+        if (!win.tab().ws.fitted) win.canvas->fit();
+        else win.canvas->update();
+    });
     if (!opts.screenshot.isEmpty()) {
-        QTimer::singleShot(700, &win, [&win, opts]() {
+        QTimer::singleShot(900, &win, [&win, opts]() {
             QImage shot = win.grab().toImage();
             shot.save(opts.screenshot);
             QApplication::quit();

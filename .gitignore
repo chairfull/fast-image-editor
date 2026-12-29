@@ -3,3 +3,4 @@ test-out/
 bench-out/
 *.log
 *.ppaint
+!tests/fixtures/*.ppaint
