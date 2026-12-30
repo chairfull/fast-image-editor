@@ -216,6 +216,10 @@ struct Document {
     QString storageDefault = "lossless"; // lossless|photo95|photo90
     QString filePath;
     int generation = 0;
+    // pack state as loaded/last saved: manifest bytes (no-op save check) and
+    // end of last complete record (torn-tail truncation before append)
+    QByteArray lastManifest;
+    qint64 packValidBytes = -1, packFileBytes = -1;
     Symbol *symbol(const QString &id);
     const Symbol *symbol(const QString &id) const;
     Symbol *symbolByName(const QString &name);
@@ -338,6 +342,9 @@ QPainter::CompositionMode blendMode(const QString &blend);
 // effort 1 = compact: stronger lossless re-encode, keep smaller; lossy tiles copied verbatim
 bool saveDocument(Document &doc, const QString &path, bool forceFull, QString *err,
                   qint64 *bytesWritten = nullptr, int effort = 0);
+// count referenced tile/blob records missing or CRC-corrupt (0 = sound);
+// export refuses rather than silently rendering holes
+int verifyRecords(Document &doc, QString *err = nullptr, bool crc = true);
 bool loadDocument(const QString &path, Document &doc, QString *err);
 bool extractPreview(const QString &path, const QString &outPath, QString *err, qint64 *previewBytes = nullptr);
 QJsonObject inspectDocument(const QString &path, QString *err);

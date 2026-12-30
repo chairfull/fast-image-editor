@@ -489,6 +489,9 @@ public:
             nd.blobs = keepBlobs;
             nd.sourceCache = keepSrc;
             nd.filePath = path;
+            nd.lastManifest = doc().lastManifest;
+            nd.packValidBytes = doc().packValidBytes;
+            nd.packFileBytes = doc().packFileBytes;
             doc() = nd;
         }
         touch();

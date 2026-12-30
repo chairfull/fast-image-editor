@@ -29,6 +29,8 @@
 #include <QProcess>
 #include <QTemporaryFile>
 #include <dlfcn.h>
+#include <cstdio>
+#include <unistd.h>
 #include <zstd.h>
 
 namespace pp {
@@ -1752,7 +1754,13 @@ QImage TileStore::decode(const QString &hash) const {
     if (off == fileOffsets.end() || filePath.isEmpty()) return {};
     QFile f(filePath);
     if (!f.open(QIODevice::ReadOnly) || !f.seek(off->first)) return {};
-    QByteArray payload = f.read(off->second);
+    QByteArray payload = f.read(off->second + 4);
+    if (payload.size() < off->second + 4) return {};
+    quint32 stored = qFromLittleEndian<quint32>(
+        (const uchar *)payload.constData() + off->second);
+    payload.truncate(off->second);
+    if (crc32((const uchar *)payload.constData(), payload.size()) != stored)
+        return {}; // corrupt record: missing, never silently wrong pixels
     if (payload.size() < 68) return {};
     int w = qFromLittleEndian<quint16>((const uchar *)payload.constData() + 64);
     int h = qFromLittleEndian<quint16>((const uchar *)payload.constData() + 66);
@@ -1812,7 +1820,13 @@ QByteArray BlobStore::get(const QString &hash) {
     if (off == fileOffsets.end() || filePath.isEmpty()) return {};
     QFile f(filePath);
     if (!f.open(QIODevice::ReadOnly) || !f.seek(off->first)) return {};
-    QByteArray payload = f.read(off->second);
+    QByteArray payload = f.read(off->second + 4);
+    if (payload.size() < off->second + 4) return {};
+    quint32 stored = qFromLittleEndian<quint32>(
+        (const uchar *)payload.constData() + off->second);
+    payload.truncate(off->second);
+    if (crc32((const uchar *)payload.constData(), payload.size()) != stored)
+        return {};
     if (payload.size() < 65) return {};
     int fmtLen = uchar(payload[64]);
     if (payload.size() < 65 + fmtLen) return {};
@@ -3809,12 +3823,74 @@ static void resolveTempTiles(Document &doc) {
     };
     for (auto &sym : doc.symbols) walk(sym.nodes);
 }
+// end of last complete record; a torn tail (crash mid-append) sits past it
+// and must be truncated before appending, or the scanner desyncs and the
+// new manifest is never found (silent loss of every later save)
+static qint64 packValidEnd(const QString &path) {
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly) || f.read(8) != QByteArray(MAGIC, 8)) return -1;
+    qint64 size = f.size(), valid = 8;
+    while (valid + 8 <= size) {
+        if (!f.seek(valid + 4)) break;
+        QByteArray lenBytes = f.read(4);
+        if (lenBytes.size() < 4) break;
+        quint32 len = qFromLittleEndian<quint32>((const uchar *)lenBytes.constData());
+        if (valid + 8 + len + 4 > size) break;
+        valid += 8 + len + 4;
+    }
+    return valid;
+}
+int verifyRecords(Document &doc, QString *err, bool crc) {
+    int bad = 0;
+    auto check = [&](const QSet<QString> &hashes, const QHash<QString, QPair<qint64, qint64>> &offsets,
+                     const QString &filePath, const std::function<bool(const QString &)> &cached) {
+        QFile f(filePath);
+        bool open = !filePath.isEmpty() && f.open(QIODevice::ReadOnly);
+        for (auto &hash : hashes) {
+            if (cached(hash)) continue;
+            auto off = offsets.find(hash);
+            if (off == offsets.end()) { bad++; continue; }
+            if (!crc) continue; // presence only (inspect stays light)
+            if (!open || !f.seek(off->first)) { bad++; continue; }
+            QByteArray payload = f.read(off->second + 4);
+            if (payload.size() < off->second + 4) { bad++; continue; }
+            quint32 stored = qFromLittleEndian<quint32>(
+                (const uchar *)payload.constData() + off->second);
+            if (crc32((const uchar *)payload.constData(), off->second) != stored) bad++;
+        }
+    };
+    check(doc.referencedTiles(), doc.tiles.fileOffsets, doc.tiles.filePath,
+          [&](const QString &h) { return doc.tiles.cache.contains(h); });
+    check(doc.referencedBlobs(), doc.blobs.fileOffsets, doc.blobs.filePath,
+          [&](const QString &h) { return doc.blobs.cache.contains(h); });
+    if (bad && err)
+        *err = QString("%1 tile/blob record(s) missing or corrupt — "
+                       "refusing to render holes; undo past a compact/crunch "
+                       "or a damaged file can cause this").arg(bad);
+    return bad;
+}
 bool saveDocument(Document &doc, const QString &path, bool forceFull, QString *err,
                   qint64 *bytesWritten, int effort) {
     if (bytesWritten) *bytesWritten = 0;
     resolveTempTiles(doc);
+    // preflight: referenced records must exist somewhere (cache or file).
+    // Undo past a compact/crunch can resurrect references the file no
+    // longer holds; fail loudly instead of writing a manifest over holes.
+    {
+        int missing = 0;
+        for (auto &h : doc.referencedTiles())
+            if (!doc.tiles.cache.contains(h) && !doc.tiles.fileOffsets.contains(h))
+                missing++;
+        for (auto &h : doc.referencedBlobs())
+            if (!doc.blobs.has(h)) missing++;
+        if (missing) {
+            if (err) *err = QString("%1 tile/blob record(s) missing (undo past "
+                                    "compact/crunch?) — save refused, document "
+                                    "unchanged on disk").arg(missing);
+            return false;
+        }
+    }
     if (!convertLossyTiles(doc, err)) return false;
-    doc.generation++;
     QSet<QString> referenced = doc.referencedTiles();
     bool append = !forceFull && doc.filePath == path && QFile::exists(path) &&
                   (!doc.tiles.inFile.isEmpty() || !doc.blobs.inFile.isEmpty());
@@ -3851,17 +3927,42 @@ bool saveDocument(Document &doc, const QString &path, bool forceFull, QString *e
         }
         jobs.append(job);
     }
-    QVector<QByteArray> payloads(jobs.size());
-    parallelFor(jobs.size(), [&](int i) { payloads[i] = tilePayloadFor(jobs[i], effort); });
-    for (int i = 0; i < jobs.size(); i++)
-        if (payloads[i].isEmpty()) { if (err) *err = "tile encode failed"; return false; }
-    QByteArray preview = makePreview(doc, &doc.preview);
-    QByteArray mani = QJsonDocument(doc.manifest()).toJson(QJsonDocument::Compact);
     // source blobs to write (new ones on append, all referenced on full)
     QVector<QString> blobJobs;
     for (auto &hash : doc.referencedBlobs())
         if (!append || !doc.blobs.inFile.contains(hash)) blobJobs.append(hash);
-    auto writeBlobs = [&](QFile &f) {
+    if (append) {
+        // truncate a torn tail first (see packValidEnd); rescan only when
+        // the file changed size behind our back
+        qint64 size = QFileInfo(path).size();
+        qint64 valid = doc.packFileBytes == size ? doc.packValidBytes
+                                                 : packValidEnd(path);
+        if (valid >= 8 && valid < size) {
+            QFile f(path);
+            if (!f.open(QIODevice::ReadWrite) || !f.resize(valid)) {
+                if (err) *err = "cannot truncate torn tail " + path;
+                return false;
+            }
+            doc.packValidBytes = doc.packFileBytes = valid;
+        }
+        // no-op save writes nothing (repeated Ctrl+S must not grow the pack
+        // by a preview+manifest each time, nor re-render the preview)
+        if (jobs.isEmpty() && blobJobs.isEmpty() && !doc.lastManifest.isEmpty()) {
+            QJsonObject now = doc.manifest();
+            QJsonObject last = QJsonDocument::fromJson(doc.lastManifest).object();
+            now.remove("generation"); last.remove("generation");
+            if (now == last) return true;
+        }
+    }
+    QVector<QByteArray> payloads(jobs.size());
+    parallelFor(jobs.size(), [&](int i) { payloads[i] = tilePayloadFor(jobs[i], effort); });
+    for (int i = 0; i < jobs.size(); i++)
+        if (payloads[i].isEmpty()) { if (err) *err = "tile encode failed"; return false; }
+    doc.generation++;
+    QByteArray preview = makePreview(doc, &doc.preview);
+    QByteArray mani = QJsonDocument(doc.manifest()).toJson(QJsonDocument::Compact);
+    using Offsets = QHash<QString, QPair<qint64, qint64>>;
+    auto writeBlobs = [&](QFile &f, Offsets &offsets, QSet<QString> &inFile) {
         for (auto &hash : blobJobs) {
             QByteArray bytes = doc.blobs.get(hash);
             if (bytes.isEmpty()) return false;
@@ -3873,60 +3974,77 @@ bool saveDocument(Document &doc, const QString &path, bool forceFull, QString *e
             payload.append(bytes);
             qint64 payloadPos = f.pos() + 8;
             if (!writeRecord(f, "BLOB", payload, bytesWritten)) return false;
-            doc.blobs.fileOffsets[hash] = {payloadPos, payload.size()};
-            doc.blobs.inFile.insert(hash);
+            offsets[hash] = {payloadPos, payload.size()};
+            inFile.insert(hash);
         }
         return true;
     };
-    auto writeTiles = [&](QFile &f) {
+    auto writeTiles = [&](QFile &f, Offsets &offsets, QSet<QString> &inFile) {
         for (int i = 0; i < jobs.size(); i++) {
             qint64 payloadPos = f.pos() + 8;
             if (!writeRecord(f, "TILE", payloads[i], bytesWritten)) return false;
-            doc.tiles.fileOffsets[jobs[i].hash] = {payloadPos, payloads[i].size()};
-            doc.tiles.inFile.insert(jobs[i].hash);
+            offsets[jobs[i].hash] = {payloadPos, payloads[i].size()};
+            inFile.insert(jobs[i].hash);
         }
+        return true;
+    };
+    auto finish = [&]() {
+        doc.filePath = path;
+        doc.tiles.filePath = path;
+        doc.blobs.filePath = path;
+        doc.lastManifest = mani;
+        doc.packValidBytes = doc.packFileBytes = QFileInfo(path).size();
         return true;
     };
     if (append) {
         QFile f(path);
         if (!f.open(QIODevice::Append)) { if (err) *err = "cannot append " + path; return false; }
         f.seek(f.size());
-        if (!writeBlobs(f) || !writeTiles(f)) { if (err) *err = "tile write failed"; return false; }
-        if (!preview.isEmpty()) writeRecord(f, "PREV", preview, bytesWritten);
-        if (!writeRecord(f, "MANI", mani, bytesWritten)) {
-            if (err) *err = "manifest write failed";
+        if (!writeBlobs(f, doc.blobs.fileOffsets, doc.blobs.inFile) ||
+            !writeTiles(f, doc.tiles.fileOffsets, doc.tiles.inFile) ||
+            (!preview.isEmpty() && !writeRecord(f, "PREV", preview, bytesWritten)) ||
+            !writeRecord(f, "MANI", mani, bytesWritten)) {
+            if (err) *err = "write failed (disk full?) — last good manifest kept";
+            doc.packFileBytes = -1; // force rescan/truncate next save
             return false;
         }
         f.flush();
-        doc.filePath = path;
-        doc.tiles.filePath = path;
-        doc.blobs.filePath = path;
-        return true;
+        ::fsync(f.handle());
+        f.close();
+        return finish();
     }
+    // full write: new offset maps stay local until the atomic rename lands,
+    // so a failed write leaves doc + old file exactly as they were
     QString tmp = path + ".tmp";
+    Offsets tileOffsets, blobOffsets;
+    QSet<QString> tilesInFile, blobsInFile;
     {
         QFile f(tmp);
         if (!f.open(QIODevice::WriteOnly)) { if (err) *err = "cannot write " + tmp; return false; }
         f.write(MAGIC, 8);
         if (bytesWritten) *bytesWritten += 8;
-        doc.tiles.fileOffsets.clear();
-        doc.tiles.inFile.clear();
-        doc.blobs.fileOffsets.clear();
-        doc.blobs.inFile.clear();
-        if (!writeBlobs(f) || !writeTiles(f)) { if (err) *err = "tile write failed"; return false; }
-        if (!preview.isEmpty()) writeRecord(f, "PREV", preview, bytesWritten);
-        if (!writeRecord(f, "MANI", mani, bytesWritten)) {
-            if (err) *err = "manifest write failed";
+        if (!writeBlobs(f, blobOffsets, blobsInFile) ||
+            !writeTiles(f, tileOffsets, tilesInFile) ||
+            (!preview.isEmpty() && !writeRecord(f, "PREV", preview, bytesWritten)) ||
+            !writeRecord(f, "MANI", mani, bytesWritten)) {
+            if (err) *err = "write failed (disk full?) — original kept";
+            f.close();
+            QFile::remove(tmp);
             return false;
         }
         f.flush();
+        ::fsync(f.handle());
     }
-    QFile::remove(path);
-    if (!QFile::rename(tmp, path)) { if (err) *err = "rename failed: " + path; return false; }
-    doc.filePath = path;
-    doc.tiles.filePath = path;
-    doc.blobs.filePath = path;
-    return true;
+    if (::rename(tmp.toLocal8Bit().constData(), path.toLocal8Bit().constData()) != 0) {
+        if (err) *err = "rename failed: " + path;
+        QFile::remove(tmp);
+        return false;
+    }
+    doc.tiles.fileOffsets = tileOffsets;
+    doc.tiles.inFile = tilesInFile;
+    doc.blobs.fileOffsets = blobOffsets;
+    doc.blobs.inFile = blobsInFile;
+    return finish();
 }
 struct ScanResult {
     QByteArray manifest;
@@ -3935,6 +4053,7 @@ struct ScanResult {
     QHash<QString, QPair<qint64, qint64>> blobOffsets;
     QHash<QString, int> tileCodecs;
     int generations = 0;
+    qint64 validEnd = 8; // end of last complete record
 };
 static bool scanPack(const QString &path, ScanResult &out, QString *err, bool previewOnly = false) {
     QFile f(path);
@@ -3979,6 +4098,7 @@ static bool scanPack(const QString &path, ScanResult &out, QString *err, bool pr
         } else {
             f.seek(payloadPos + len + 4);
         }
+        out.validEnd = payloadPos + len + 4;
         if (f.pos() <= recStart) break;
     }
     return true;
@@ -3990,6 +4110,9 @@ bool loadDocument(const QString &path, Document &doc, QString *err) {
     QJsonDocument jd = QJsonDocument::fromJson(scan.manifest);
     if (!Document::fromManifest(jd.object(), doc, err)) return false;
     doc.filePath = path;
+    doc.lastManifest = scan.manifest;
+    doc.packValidBytes = scan.validEnd;
+    doc.packFileBytes = QFileInfo(path).size();
     if (!scan.preview.isEmpty())
         doc.preview = decodeImageBytes(previewPayloadBytes(scan.preview, nullptr));
     doc.tiles.filePath = path;
@@ -4105,6 +4228,7 @@ QJsonObject inspectDocument(const QString &path, QString *err) {
             {"blobs_referenced", int(doc.referencedBlobs().size())},
             {"layers_info", layerInfo},
             {"tiles_in_file", int(doc.tiles.inFile.size())},
+            {"missing_records", verifyRecords(doc, nullptr, false)},
             {"generation", doc.generation},
             {"file_bytes", QFileInfo(path).size()},
             {"preview_bytes", scan.preview.size()},
@@ -4633,6 +4757,7 @@ QJsonObject crunchDocument(Document &docIn, const CrunchOpts &opts, QString *err
 bool exportFlatten(Document &doc, const QString &outPath, QString *err) {
     const Symbol *root = doc.root();
     if (!root) { if (err) *err = "no root symbol"; return false; }
+    if (verifyRecords(doc, err)) return false;
     QImage img = renderSymbolCpu(doc, *root);
     return saveImageFile(img, outPath, outPath.endsWith(".webp") ? 90 : 100, err);
 }
@@ -4663,6 +4788,7 @@ bool exportSeparate(Document &doc, const QString &outDir, QString *err, QJsonObj
                     bool outlineText) {
     Symbol *root = doc.root();
     if (!root) { if (err) *err = "no root symbol"; return false; }
+    if (verifyRecords(doc, err)) return false;
     QDir().mkpath(outDir);
     QPointF origin = documentOrigin(doc);
     // all markers in doc (for each unit we attach markers whose node is in that unit;
@@ -4715,6 +4841,9 @@ bool exportSeparate(Document &doc, const QString &outDir, QString *err, QJsonObj
         tmp.variantGroups = root->variantGroups;
         tmp.nodes = u.nodes;
         for (auto &n : tmp.nodes) n.exportMode = "inherit";
+        // inherit-alpha clips to what's below in the parent; a standalone
+        // unit has nothing below, so the first node must not clip to empty
+        if (!tmp.nodes.isEmpty()) tmp.nodes[0].inheritAlpha = false;
         QMap<QString, QString> choices;
         if (!u.variantGroup.isEmpty()) choices[u.variantGroup] = u.variantOption;
         QImage img = renderSymbolCpu(doc, tmp, 1.0, choices);

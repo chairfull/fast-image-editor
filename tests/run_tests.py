@@ -1157,5 +1157,74 @@ jrun("export", lz, f"{ROOT}/lazy.png")
 px = Image.open(f"{ROOT}/lazy.png").convert("RGBA").getpixel((900, 700))
 check("edit unloaded tile", px[0] > 200 and px[1] > 200)
 
+# audit Dec 29: crash-safety / no silent holes / no-op save / separate+inherit
+import struct as _s2
+def records(data):
+    pos, out = 8, []
+    while pos + 8 <= len(data):
+        ln = _s2.unpack("<I", data[pos+4:pos+8])[0]
+        if pos + 8 + ln + 4 > len(data): break
+        out.append((data[pos:pos+4], pos, ln)); pos += 8 + ln + 4
+    return out
+adoc = f"{ROOT}/audit.ppaint"
+jrun("create", adoc, "--size", "400x300"); jrun("import", adoc, green, "--name", "g")
+jrun("paint", adoc, "--layer", "g", "--x", "50", "--y", "50",
+     "--radius", "20", "--color", "#ffff00")
+# no-op save: same transform again writes nothing
+jrun("transform", adoc, "--layer", "g", "--x", "0")
+size0 = os.path.getsize(adoc)
+jrun("transform", adoc, "--layer", "g", "--x", "0")
+check("no-op save writes nothing", os.path.getsize(adoc) == size0)
+# torn tail (crash mid-append) then keep editing: edit must survive
+jrun("paint", adoc, "--layer", "g", "--x", "80", "--y", "80",
+     "--radius", "15", "--color", "#00ffff")
+data = open(adoc, "rb").read()
+mani = [p for t, p, ln in records(data) if t == b"MANI"][-1]
+open(adoc, "wb").write(data[:mani - 20])  # tear inside last append
+jrun("paint", adoc, "--layer", "g", "--x", "30", "--y", "30",
+     "--radius", "10", "--color", "#ff00ff")
+jrun("export", adoc, f"{ROOT}/audit.png")
+pxs = Image.open(f"{ROOT}/audit.png").convert("RGBA").getdata()
+check("torn tail truncated, later edit survives",
+      any(p[0] > 200 and p[1] < 80 and p[2] > 200 for p in pxs))
+# missing tile record: export + save refuse loudly, inspect counts it
+data = open(adoc, "rb").read()
+kept = data[:8] + b"".join(data[p:p+8+ln+4] for t, p, ln in records(data)
+                            if t != b"TILE")
+open(adoc, "wb").write(kept)
+check("inspect counts missing records",
+      jrun("inspect", adoc)["missing_records"] >= 1)
+r = run("export", adoc, f"{ROOT}/audit2.png", expect=1)
+check("missing tile export refused", "missing or corrupt" in r.stderr)
+r = run("transform", adoc, "--layer", "g", "--x", "5", expect=1)
+check("missing tile save refused", "save refused" in r.stderr)
+# corrupt tile payload (CRC): export refused, not silently blank
+cdoc = f"{ROOT}/audit-corrupt.ppaint"
+jrun("create", cdoc, "--size", "400x300"); jrun("import", cdoc, green, "--name", "g")
+jrun("paint", cdoc, "--layer", "g", "--x", "50", "--y", "50",
+     "--radius", "20", "--color", "#ffff00")
+data = bytearray(open(cdoc, "rb").read())
+for t, p, ln in records(bytes(data)):
+    if t == b"TILE":
+        for k in range(p + 78, p + 8 + ln): data[k] ^= 0x5A
+open(cdoc, "wb").write(data)
+r = run("export", cdoc, f"{ROOT}/audit3.png", expect=1)
+check("corrupt tile export refused", "missing or corrupt" in r.stderr)
+# separate export: inherit-alpha instance alone must not clip to empty
+idoc = f"{ROOT}/audit-inherit.ppaint"
+jrun("create", idoc, "--size", "400x300")
+jrun("add-fill", idoc, "--color", "#202020", "--x", "0", "--y", "0",
+     "--w", "400", "--h", "300")
+jrun("create-symbol", idoc, "--name", "doll", "--size", "100x100")
+jrun("import", idoc, red, "--into", "doll")
+jrun("add-instance", idoc, "--symbol", "doll", "--x", "50", "--y", "50")
+inst = [l for l in jrun("layers", idoc)["layers"] if l["type"] == "instance"][0]
+jrun("set-alpha", idoc, "--layer", inst["name"], "--inherit", "on")
+jrun("set-export", idoc, "--layer", inst["name"], "--mode", "separate")
+out = jrun("export-separate", idoc, f"{ROOT}/audit-sep")
+unit = [u for u in out["units"] if u["name"] == inst["name"]][0]
+check("separate inherit-alpha unit not empty",
+      unit["trim"]["w"] > 10 and unit["trim"]["h"] > 10)
+
 
 print(f"{PASS} PASS")

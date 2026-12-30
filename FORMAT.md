@@ -53,10 +53,15 @@ record  type[4]  u32le len  payload  u32le crc32(payload)
   source, original dims kept; linked = relink restores, embedded =
   destructive, labelled). Islands edit via delta tiles; repack on crunch.
 - Save appends only new tiles + preview + manifest; unedited tile records
-  are never rewritten. `compact` rewrites with referenced tiles only,
-  re-encoding lossless tiles stronger and keeping the smaller result.
-  Crash mid-append: last good manifest wins. Old v1 files load unchanged;
-  pre-codec builds cannot read codec 2/3 tiles.
+  are never rewritten. A save with no changes writes nothing. `compact`
+  rewrites with referenced tiles only, re-encoding lossless tiles stronger
+  and keeping the smaller result, via tmp file + atomic rename (original
+  kept on any failure). Crash mid-append: last good manifest wins, and the
+  torn tail is truncated before the next append so later saves are never
+  lost to scanner desync. Tile/blob CRCs verify on decode; export refuses
+  missing/corrupt records instead of rendering holes (`inspect` counts
+  missing). Old v1 files load unchanged; pre-codec builds cannot read
+  codec 2/3 tiles.
 - Load scans record headers, seeks past tile payloads, decodes tiles lazily.
   `extract-preview` reads only the preview record.
 - Brush edits use temp tile ids in memory; hashed once, at save.
